@@ -1,5 +1,23 @@
 # Research and Change Record
 
+## Opt-in official-sector estimand (official_sector_v1) — 2026-11-04
+
+On branch `dev/gnnv4`. Added `hammertime_100/src/target_official.py` and selected it with `target.definition: official_sector_v1`, used only by the new `configs/train_2023_fastf1_season_gnnv4_official.yaml`. The estimand is:
+- the FIA timing-loop Sector1/2/3 duration from `raw_laps.parquet`,
+- minus a per-(driver, stint, sector) clean-air expectation `a + b·stint-lap`, with an in-sample (default) or causal reference,
+- where clean air means the physical-order gap stays above 2.5 s through the sector,
+- excluding SC/VSC/yellow/red, pit in/out, lap 1, deleted and inaccurate laps,
+- predicted from the state at sector entry.
+
+cohort_v4 builds these labels when the config selects them (it needs `--raw-sessions-dir`). Lap-level physics tests then use 3 sectors per lap with unchanged thresholds. Reports carry `estimand` and a note that the R² acceptance range applies only after review. `target.definition` defaults to `mini_sector_v1`, so every existing config, target, split, metric, gate and threshold is unchanged.
+
+Evidence from the read-only diagnostic (`diagnose_r2.py --candidate-official-sectors`, authentic 22 races):
+- a monotone traffic signal: +0.29 s mean residual at minimum gap < 0.5 s, about 0 beyond 2 s;
+- no higher noise ceiling: held-out gap-ceiling R² ≤ 0 for all variants, against 0.09–0.15 for the default target;
+- only ~40% of sectors receive a stint fit.
+
+The estimand is therefore recorded as a candidate for review, not a replacement. Only fixture tests ran (314 tests; the 2 failures that already existed on `dev/gnnv3` remain). No cohort was built and no training or evaluation was run.
+
 ## GNNv4 R² root cause, aero head and memory-safe cohort — 2026-11-04
 
 On branch `dev/gnnv4`. Added the read-only `hammertime_100/tools/diagnose_r2.py` and ran it on the authentic 22-race normalized source. Findings:

@@ -70,7 +70,7 @@ Lap totals are worse in every variant. On Italy, Spain and Hungary the residual 
 
 Within-gap spread is large, though, and the signal does not carry over to held-out races. Only ~40% of sectors get a stint fit, because just 26% of sectors are clean and at least 4 clean laps are required. The causal fit's high raw lap-to-lap correlation (0.96) reflects trend-extrapolation drift, not repeatable signal.
 
-Conclusion: on this evidence the candidate does not raise the noise ceiling above the current target's, so step B (an opt-in target builder) is not justified as specified. Possible next diagnostics, each still read-only:
+Conclusion: on this evidence the candidate does not raise the noise ceiling above the current target's. On request it was nevertheless implemented as an **opt-in estimand for review**: `src/target_official.py`, selected by `target.definition: official_sector_v1` in `configs/train_2023_fastf1_season_gnnv4_official.yaml` (assumptions A42–A47, open questions #22–#24). The default target is unchanged. Possible next diagnostics, each still read-only:
 - a race-level random-effect or field-relative reference instead of per-stint fits
 - heteroscedastic evaluation (the variance grows sharply as the gap shrinks)
 - a distance-rescaled mini-sector target (review flag `rescale_lap_distance`)

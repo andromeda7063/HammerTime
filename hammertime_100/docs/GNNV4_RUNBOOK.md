@@ -45,6 +45,24 @@ Options: `--device cpu|cuda` / `-Device`, `--epochs N` / `-Epochs N`, `--resume 
 
 The first run builds the cohort (one race at a time). Later runs with the same config, source and code reuse it after re-hashing every shard.
 
+### Optional: official-sector estimand (`official_sector_v1`)
+
+This is a different, review-gated target: FIA timing-loop sectors against a per-stint clean-air trend. Its R² is not comparable with the default target. It needs the raw sessions directory (`raw_laps.parquet` per race) and builds its own cohort.
+
+Linux:
+
+```bash
+HAMMERTIME_NORMALIZED_SOURCE=<old-run>/race_cache HAMMERTIME_RAW_SESSIONS=<raw_sessions> hammertime_100/tools/train_gnnv4.sh --config hammertime_100/configs/train_2023_fastf1_season_gnnv4_official.yaml --preflight-only
+```
+
+Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File hammertime_100\tools\train_gnnv4.ps1 -NormalizedSource <old-run>\race_cache -RawSessions <raw_sessions> -Config hammertime_100\configs\train_2023_fastf1_season_gnnv4_official.yaml -PreflightOnly
+```
+
+Drop `--preflight-only` / `-PreflightOnly` for the full run. `test_metrics.json` then reports `"estimand": "official_sector_v1"` and lap-level physics tests over 3 sectors per lap.
+
 ## 3. Outputs (`.local/research-history/gnnv4-<UTC>-<pid>/`)
 
 - `run.log`, `run_manifest.json`, `effective_config.yaml`
