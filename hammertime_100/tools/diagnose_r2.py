@@ -213,102 +213,10 @@ def split_baselines(per_race_labels: list[pd.DataFrame], race_ids: list[str],
     return result
 
 
-# ───────── candidate estimand: official-sector traffic delay (read-only) ─────────
-# Not used by any training path. It reports whether an FIA-timing-loop target
-# would have a higher noise ceiling than the current mini-sector target.
-
-def physical_gaps(aligned: pd.DataFrame, lap_length_m: float) -> pd.DataFrame:
-    """Vectorised gap (s) to the physically next car (circular order) per frame."""
-    frame = aligned[["TimeSec", "Driver", "Distance", "Speed", "IsValid", "IsPitLap"]].copy()
-    frame = frame[frame["IsValid"].astype("boolean").fillna(False).astype(bool)
-                  & ~frame["IsPitLap"].astype("boolean").fillna(False).astype(bool)]
-    frame["pos"] = pd.to_numeric(frame["Distance"], errors="coerce") % float(lap_length_m)
-    frame["v"] = (pd.to_numeric(frame["Speed"], errors="coerce") / 3.6).clip(lower=10.0)
-    frame = frame.dropna(subset=["pos", "v"]).sort_values(["TimeSec", "pos"], kind="stable")
-    group = frame.groupby("TimeSec", sort=False)["pos"]
-    ahead = group.shift(-1)
-    first = group.transform("first")
-    size = group.transform("size")
-    ahead = ahead.fillna(first + float(lap_length_m))  # wrap the leader-on-track to the first car
-    gap = (ahead - frame["pos"]) / frame["v"]
-    gap[size < 2] = np.inf
-    frame["gap"] = gap
-    return frame[["TimeSec", "Driver", "gap"]]
-
-
-def official_sector_table(raw_laps: pd.DataFrame, gaps: pd.DataFrame, race_id: str) -> pd.DataFrame:
-    """One row per (driver, lap, official sector) with timing-loop duration and gap stats."""
-    laps = raw_laps.copy()
-    laps["Driver"] = laps["DriverNumber"].astype(str)
-    secs = lambda column: pd.to_timedelta(laps[column]).dt.total_seconds()  # noqa: E731
-    starts = {1: secs("LapStartTime"), 2: secs("Sector1SessionTime"), 3: secs("Sector2SessionTime")}
-    ends = {1: secs("Sector1SessionTime"), 2: secs("Sector2SessionTime"), 3: secs("Sector3SessionTime")}
-    status = laps["TrackStatus"].astype(str)
-    excluded = (status.str.contains("2|4|5|6|7") | laps["PitInTime"].notna() | laps["PitOutTime"].notna()
-                | (pd.to_numeric(laps["LapNumber"], errors="coerce") <= 1)
-                | laps["Deleted"].astype("boolean").fillna(False).astype(bool)
-                | ~laps["IsAccurate"].astype("boolean").fillna(False).astype(bool))
-    rows = []
-    for sector in (1, 2, 3):
-        duration = secs(f"Sector{sector}Time")
-        rows.append(pd.DataFrame({
-            "RaceId": race_id, "Driver": laps["Driver"], "LapNumber": pd.to_numeric(laps["LapNumber"]),
-            "Stint": pd.to_numeric(laps["Stint"], errors="coerce"),
-            "TyreLife": pd.to_numeric(laps["TyreLife"], errors="coerce"), "Sector": sector,
-            "Start": starts[sector], "End": ends[sector], "Duration": duration,
-            "Excluded": excluded.to_numpy()}))
-    table = pd.concat(rows, ignore_index=True)
-    table = table[np.isfinite(table["Duration"]) & np.isfinite(table["Start"]) & np.isfinite(table["End"])
-                  & (table["End"] > table["Start"])].reset_index(drop=True)
-    min_gap = np.full(len(table), np.nan)
-    entry_gap = np.full(len(table), np.nan)
-    for driver, idx in table.groupby("Driver").groups.items():
-        driver_gaps = gaps[gaps["Driver"].astype(str) == str(driver)]
-        if driver_gaps.empty:
-            continue
-        times = driver_gaps["TimeSec"].to_numpy(float)
-        values = driver_gaps["gap"].to_numpy(float)
-        order = np.argsort(times)
-        times, values = times[order], values[order]
-        for row in idx:
-            lo, hi = np.searchsorted(times, [table.at[row, "Start"], table.at[row, "End"]])
-            if hi > lo:
-                min_gap[row] = float(np.min(values[lo:hi]))
-                entry_gap[row] = float(values[lo])
-    table["MinGap"] = min_gap
-    table["EntryGap"] = entry_gap
-    return table
-
-
-def official_sector_residuals(table: pd.DataFrame, clean_gap: float = 2.5, min_clean: int = 4) -> pd.DataFrame:
-    """Expected clean-air time per (driver, stint, sector) = a + b * stint-lap.
-
-    Within a stint TyreLife and LapNumber rise together, so a separate fuel
-    (lap) and tyre (age) slope are not identifiable; one linear stint-lap trend
-    carries both. ``ResidualInSample`` fits on all clean laps of the stint
-    (retrospective calibration, like the current target); ``ResidualCausal``
-    fits only on earlier clean laps (forecast-valid).
-    """
-    table = table.copy()
-    table["Clean"] = (~table["Excluded"]) & (table["MinGap"] > clean_gap)
-    table["ResidualInSample"] = np.nan
-    table["ResidualCausal"] = np.nan
-    for _, group in table.groupby(["Driver", "Stint", "Sector"]):
-        group = group.sort_values("LapNumber")
-        clean = group[group["Clean"]]
-        if len(clean) >= min_clean and clean["LapNumber"].nunique() >= 2:
-            slope, intercept = np.polyfit(clean["LapNumber"], clean["Duration"], 1)
-            usable = group.index[~group["Excluded"]]
-            table.loc[usable, "ResidualInSample"] = (
-                group.loc[usable, "Duration"] - (intercept + slope * group.loc[usable, "LapNumber"]))
-        for row, lap in zip(group.index, group["LapNumber"]):
-            if group.at[row, "Excluded"]:
-                continue
-            history = clean[clean["LapNumber"] < lap]
-            if len(history) >= min_clean and history["LapNumber"].nunique() >= 2:
-                slope, intercept = np.polyfit(history["LapNumber"], history["Duration"], 1)
-                table.at[row, "ResidualCausal"] = table.at[row, "Duration"] - (intercept + slope * lap)
-    return table
+# Candidate-estimand helpers live in src/target_official.py (single implementation).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from target_official import (official_sector_residuals, official_sector_table,  # noqa: E402
+                             physical_gaps)
 
 
 def candidate_target_summary(tables: list[pd.DataFrame], race_ids: list[str]) -> dict:

@@ -217,6 +217,29 @@ def validate_config(config: dict) -> None:
     if "residual" in config.get("model", {}):
         if not isinstance(config["model"]["residual"], bool):
             raise ValueError("model.residual must be a boolean.")
+    definition = config.get("target", {}).get("definition", "mini_sector_v1")
+    if definition not in ("mini_sector_v1", "official_sector_v1"):
+        raise ValueError("target.definition must be 'mini_sector_v1' or 'official_sector_v1'.")
+    if definition == "official_sector_v1":
+        official = config.get("target", {}).get("official", {})
+        if not isinstance(official, dict):
+            raise ValueError("target.official must be a mapping.")
+        if official.get("reference", "in_sample") not in ("in_sample", "causal"):
+            raise ValueError("target.official.reference must be 'in_sample' or 'causal'.")
+        for key, minimum in (("clean_gap_sec", 0.0), ("min_clean_laps", 2), ("sectors_per_lap", 1)):
+            item = official.get(key)
+            if item is not None and (isinstance(item, bool) or not isinstance(item, (int, float))
+                                     or not math.isfinite(item) or item < minimum):
+                raise ValueError(f"Invalid target.official.{key}: {item!r}")
+        if graph_cfg.get("node_feature_schema") != "circuit_context_v3":
+            raise ValueError("target.definition='official_sector_v1' is supported by the cohort_v4 "
+                             "path only (graph.node_feature_schema='circuit_context_v3').")
+        flags = config.get("review_flags") or {}
+        conflicting = [name for name in ("rescale_lap_distance", "detrend_clean_air_reference",
+                                         "exclude_lap1_and_yellow_targets") if flags.get(name)]
+        if conflicting:
+            raise ValueError("Mini-sector review flags cannot be combined with official_sector_v1: "
+                             f"{conflicting}")
     clip = value("target.clip_delta_sec")
     if (not isinstance(clip, list) or len(clip) != 2
             or any(isinstance(item, bool) or not isinstance(item, (int, float))
