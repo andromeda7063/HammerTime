@@ -85,5 +85,63 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(code, 3)
 
 
+class OfficialRunnerTests(unittest.TestCase):
+    def setUp(self):
+        from test_cohort_v4 import LAP, race_tables
+        from test_target_official import fixture_raw_laps
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        config = fixture_config(train_stride=2)
+        config["train"]["max_epochs"] = 1
+        config["target"]["definition"] = "official_sector_v1"
+        config["target"]["official"] = {"clean_gap_sec": 0.0, "min_clean_laps": 2,
+                                        "reference": "in_sample", "sectors_per_lap": 3}
+        self.config_path = self.root / "config.yaml"
+        self.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        self.raw = self.root / "raw"
+        specs, records, paths, labels = [], [], [], []
+        for index in range(3):
+            aligned, label_table = race_tables(index, seconds=200.0)
+            path = self.root / f"aligned_{index}.parquet"
+            aligned.to_parquet(path, index=False)
+            (self.raw / f"R{index}").mkdir(parents=True)
+            fixture_raw_laps(index).to_parquet(self.raw / f"R{index}" / "raw_laps.parquet")
+            specs.append({"race_id": f"R{index}", "circuit_id": f"c{index}", "lap_length_m": LAP,
+                          "year": 2023, "gp": f"G{index}", "session_type": "R"})
+            records.append({"race_id": f"R{index}"})
+            paths.append(path)
+            labels.append(label_table)
+        self.fixture = (specs, records, paths, labels)
+        self.source = self.root / "race_cache"
+        self.source.mkdir()
+        manifest = self.source / "normalized_source_manifest.json"
+        manifest.write_text(json.dumps({"fixture": "official"}), encoding="utf-8")
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        (self.source / "normalized_source_manifest.json.sha256").write_text(f"{digest}  x\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _source(self, *_args, **_kwargs):
+        return (*self.fixture, "fixture-hash")
+
+    def _argv(self, output, *extra):
+        return ["--normalized-source", str(self.source), "--config", str(self.config_path),
+                "--output", str(output), "--cohort-root", str(self.root / "cohorts"),
+                "--threads", "1", "--log-every-batches", "1", "--device", "cpu", *extra]
+
+    def test_missing_raw_sessions_is_rejected(self):
+        self.assertEqual(train_gnnv4.main(self._argv(self.root / "run", "--preflight-only")), 2)
+
+    def test_official_run_reports_estimand_and_three_sector_laps(self):
+        with patch.object(cohort_v4, "_read_source", self._source):
+            code = train_gnnv4.main(self._argv(self.root / "run", "--raw-sessions-dir", str(self.raw)))
+        self.assertEqual(code, 0)
+        report = json.loads((self.root / "run" / "test_metrics.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["estimand"], "official_sector_v1")
+        self.assertEqual(report["sectors_per_lap_for_lap_tests"], 3)
+        self.assertIn("only after review", report["target_definition"])
+
+
 if __name__ == "__main__":
     unittest.main()

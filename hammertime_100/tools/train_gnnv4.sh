@@ -5,7 +5,10 @@
 #
 # Usage:
 #   hammertime_100/tools/train_gnnv4.sh [--preflight-only] [--device auto|cuda|cpu]
-#                                       [--epochs N] [--resume DIR] [-- extra runner args]
+#                                       [--epochs N] [--resume DIR] [--config YAML]
+#                                       [-- extra runner args]
+#   --config defaults to the GNNv4 config; the official-sector estimand config
+#   (configs/train_2023_fastf1_season_gnnv4_official.yaml) needs HAMMERTIME_RAW_SESSIONS.
 # Environment overrides (skip the prompts):
 #   HAMMERTIME_NORMALIZED_SOURCE  <old-run>/race_cache
 #   HAMMERTIME_RAW_SESSIONS       raw_sessions dir (only for the yellow-flag review flag; optional)
@@ -19,6 +22,7 @@ PREFLIGHT=0
 DEVICE=auto
 EPOCHS=''
 RESUME_DIR=''
+CONFIG=hammertime_100/configs/train_2023_fastf1_season_gnnv4.yaml
 EXTRA=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -26,8 +30,9 @@ while [[ $# -gt 0 ]]; do
     --device) DEVICE="${2:?--device needs auto|cuda|cpu}"; shift 2 ;;
     --epochs) EPOCHS="${2:?--epochs needs a number}"; shift 2 ;;
     --resume) RESUME_DIR="${2:?--resume needs a run directory}"; shift 2 ;;
+    --config) CONFIG="${2:?--config needs a YAML path}"; shift 2 ;;
     --) shift; EXTRA=("$@"); break ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
@@ -45,8 +50,15 @@ for required in "$SOURCE/normalized_source_manifest.json" "$SOURCE/normalized_so
   [[ -e "$required" ]] || { printf 'Required normalized-source input missing: %s\n' "$required" >&2; exit 2; }
 done
 
+[[ -f "$CONFIG" ]] || { printf 'Config not found: %s\n' "$CONFIG" >&2; exit 2; }
 RAW_ARGS=()
 RAW="${HAMMERTIME_RAW_SESSIONS:-}"
+if grep -Eq '^[[:space:]]*definition:[[:space:]]*"?official_sector_v1' "$CONFIG"; then
+  if [[ -z "$RAW" ]]; then
+    read -r -e -p 'Raw sessions directory (raw_laps.parquet per race, needed for official_sector_v1): ' RAW
+  fi
+  [[ -n "$RAW" ]] || { printf 'official_sector_v1 requires a raw sessions directory.\n' >&2; exit 2; }
+fi
 if [[ -n "$RAW" ]]; then
   RAW="$(realpath -e -- "$RAW")"
   RAW_ARGS=(--raw-sessions-dir "$RAW")
@@ -98,7 +110,7 @@ export OMP_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS" OPENBLAS_NUM_THREAD
 set +e
 uv run --frozen python hammertime_100/train_gnnv4.py \
   --normalized-source "$SOURCE" "${RAW_ARGS[@]}" \
-  --config hammertime_100/configs/train_2023_fastf1_season_gnnv4.yaml \
+  --config "$CONFIG" \
   --output "$OUT" \
   --device "$EFFECTIVE" \
   --batch-size "$BATCH" --grad-accum "$ACCUM" \

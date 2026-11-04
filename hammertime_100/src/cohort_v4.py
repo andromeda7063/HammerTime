@@ -61,7 +61,7 @@ COHORT_FORMAT = "hammertime-compact-cohort-v4"
 COHORT_SCHEMA_VERSION = 1
 SRC_DIR = Path(__file__).resolve().parent
 CODE_FILES = ("cohort_v4.py", "context_features.py", "graph.py", "physical_graph.py",
-              "dataset.py", "target.py", "preprocess.py", "review_flags.py")
+              "dataset.py", "target.py", "preprocess.py", "review_flags.py", "target_official.py")
 FRAME_ARRAYS = ("frames_x", "frames_mask", "frames_time", "frames_coverage", "frames_sc",
                 "edge_offsets", "edge_index", "edge_attr")
 WINDOW_ARRAYS = ("win_start", "win_target", "win_mask", "win_gap", "win_lap", "win_sector",
@@ -291,6 +291,15 @@ def _race_frames_and_windows(snapshots: list, samples: list, edge_dim: int, num_
             "frames_sc": safety, "edge_offsets": offsets, "edge_index": edges, "edge_attr": attrs, **win}
 
 
+def raw_laps_path(raw_sessions_dir: str | Path, race_id: str) -> Path:
+    """raw_laps.parquet for a race (directory named by race id or its safe form)."""
+    root = Path(raw_sessions_dir).expanduser()
+    for candidate in (root / race_id / "raw_laps.parquet", root / safe_component(race_id) / "raw_laps.parquet"):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"raw_laps.parquet for {race_id} is missing under {root}.")
+
+
 def _max_drivers(aligned_paths: list[Path]) -> int:
     counts = [pd.read_parquet(path, columns=["Driver"])["Driver"].nunique() for path in aligned_paths]
     return int(max(counts)) if counts else 0
@@ -332,6 +341,10 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
     flags = review_flags(config)
     if flags["exclude_lap1_and_yellow_targets"] and raw_sessions_dir is None:
         raise ValueError("review_flags.exclude_lap1_and_yellow_targets needs --raw-sessions-dir (TrackStatus).")
+    from target_official import ESTIMAND as OFFICIAL_ESTIMAND, build_official_sector_targets, target_definition
+    definition = target_definition(config)
+    if definition == OFFICIAL_ESTIMAND and raw_sessions_dir is None:
+        raise ValueError("target.definition='official_sector_v1' needs --raw-sessions-dir (raw_laps.parquet).")
     headroom = float(config.get("cohort", {}).get("memory_headroom_fraction", 0.25)
                      if headroom_fraction is None else headroom_fraction)
     output_dir = Path(output_dir).expanduser().resolve()
@@ -372,6 +385,11 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
             race_config["session"]["processed_dir"] = str(race_dir / "rebuilt_targets")
             aligned, labels, flag_report = apply_review_flags(
                 aligned, labels, race_config, flags, raw_sessions_dir=raw_sessions_dir)
+            target_report = {"estimand": definition}
+            if definition == OFFICIAL_ESTIMAND:
+                # Replace the cached mini-sector labels with timing-loop sector labels.
+                labels, target_report = build_official_sector_targets(
+                    aligned, pd.read_parquet(raw_laps_path(raw_sessions_dir, race_id)), race_config)
             contextual = prepare_context_features(aligned, {race_id: sessions_by_race[race_id]},
                                                   sample_hz=float(config["preprocess"]["sample_hz"]),
                                                   mini_sectors=int(config["track"]["mini_sectors"]),
@@ -397,7 +415,8 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
                     "edges": int(arrays["edge_index"].shape[1]),
                     "windows_stride1": int(arrays["win_start"].shape[0]),
                     "driver_names": driver_names, "circuit_id": sessions_by_race[race_id]["circuit_id"],
-                    "lap_length_m": float(spec["lap_length_m"]), "review_flags": flag_report}
+                    "lap_length_m": float(spec["lap_length_m"]), "review_flags": flag_report,
+                    "target": target_report}
             (race_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             shutil.rmtree(race_dir / "rebuilt_targets", ignore_errors=True)
             label_counts[race_id] = int(len(labels))
@@ -423,7 +442,7 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
             "sessions": [{key: record.get(key) for key in ("race_id", "provider", "year", "gp",
                                                             "session_type", "session_key")}
                          for record in records],
-            "code_sha256": code_fingerprint(), "review_flags": flags,
+            "code_sha256": code_fingerprint(), "review_flags": flags, "estimand": definition,
             "node_feature_schema": feature_schema_metadata(schema, config["graph"]["compound_categories"]),
             "edge_feature_schema": edge_schema, "num_nodes": num_nodes, "in_dim": len(names),
             "edge_dim": edge_dim, "window_size": W, "horizon": K,

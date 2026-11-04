@@ -145,8 +145,13 @@ def evaluate_run(model, loaders, config, device, checkpoint, out_dir: Path, coho
             or not np.allclose(cohort.feature_scaler.scale_, saved.get("scale_", []))):
         raise ValueError("Best checkpoint scaler does not match the cohort's train-only scaler.")
     y_true, y_pred, records = predict_test_set(model, test_loader, device)
+    from target_official import ESTIMAND as OFFICIAL_ESTIMAND, official_settings, target_definition
     physics_cfg = config["physics_tests"]
-    mini_sectors = int(config["track"]["mini_sectors"])
+    definition = target_definition(config)
+    # A "complete lap" is 20 mini-sectors for the default target and the three
+    # official sectors for official_sector_v1 (reviewed gate-method choice, A47).
+    mini_sectors = (int(official_settings(config)["sectors_per_lap"]) if definition == OFFICIAL_ESTIMAND
+                    else int(config["track"]["mini_sectors"]))
 
     def gates(rows):
         return [
@@ -183,9 +188,15 @@ def evaluate_run(model, loaders, config, device, checkpoint, out_dir: Path, coho
         "best_validation_r2_diagnostic": checkpoint.get("val_r2"),
         "split": cohort.manifest["split"], "sessions": cohort.manifest["sessions"],
         "cohort_manifest_sha256": cohort.manifest_sha256,
-        "target_definition": ("existing target builder; full-session calibrated"
-                              if not any(cohort.manifest["review_flags"].values())
-                              else f"review flags ON: {cohort.manifest['review_flags']}"),
+        "estimand": definition,
+        "sectors_per_lap_for_lap_tests": mini_sectors,
+        "target_definition": (
+            ("existing target builder; full-session calibrated"
+             if not any(cohort.manifest["review_flags"].values())
+             else f"review flags ON: {cohort.manifest['review_flags']}")
+            if definition != OFFICIAL_ESTIMAND else
+            f"official_sector_v1 ({official_settings(config)['reference']} stint reference); "
+            "R² acceptance range is defined for mini_sector_v1 and applies here only after review"),
         "device": str(device),
     }
     _atomic_json(out_dir / "test_metrics.json", _json_safe(report))
@@ -243,6 +254,12 @@ def main(argv: list[str] | None = None) -> int:
     config = yaml.safe_load(args.config.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
     config = apply_cli_overrides(config, args)
     validate_config(config)
+    from target_official import ESTIMAND as OFFICIAL_ESTIMAND, target_definition
+    official = target_definition(config) == OFFICIAL_ESTIMAND
+    if official and args.raw_sessions_dir is None:
+        print("target.definition='official_sector_v1' requires --raw-sessions-dir (raw_laps.parquet).",
+              file=sys.stderr)
+        return 2
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -270,6 +287,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.preflight_only:
         from cohort_v4 import _read_source, estimate_build_bytes
         _specs, _records, aligned_paths, _labels, _ = _read_source(normalized_source)
+        if official:
+            from cohort_v4 import raw_laps_path
+            for spec in _specs:
+                raw_laps_path(args.raw_sessions_dir, str(spec["race_id"]))
+            LOG.info("Preflight: raw_laps.parquet present for all %d races.", len(_specs))
         memory_preflight("cohort build (one race at a time)", estimate_build_bytes(aligned_paths), headroom)
         LOG.info("Preflight: normalized source verified (%d races); cohort %s would be built on the first run.",
                  len(aligned_paths), cohort_dir)

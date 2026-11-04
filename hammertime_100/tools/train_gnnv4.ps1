@@ -28,6 +28,10 @@ param(
 
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
 
+    # Default GNNv4 config; configs\train_2023_fastf1_season_gnnv4_official.yaml selects
+    # the official-sector estimand and requires -RawSessions.
+    [string]$Config = 'hammertime_100\configs\train_2023_fastf1_season_gnnv4.yaml',
+
     [switch]$PreflightOnly,
 
     [string[]]$ExtraArgs = @()
@@ -52,6 +56,10 @@ foreach ($Required in @('normalized_source_manifest.json', 'normalized_source_ma
 
 Push-Location $RepoRoot
 try {
+    $Config = Resolve-ExistingPath $Config 'Config'
+    if ((Select-String -LiteralPath $Config -Pattern '^\s*definition:\s*"?official_sector_v1' -Quiet) -and -not $RawSessions) {
+        throw 'official_sector_v1 requires -RawSessions (raw_laps.parquet per race).'
+    }
     # Device probe (informational; the runner repeats it and falls back to CPU itself).
     $ProbeCode = @'
 import torch
@@ -108,7 +116,7 @@ else:
 
     $Arguments = @('run', '--frozen', 'python', 'hammertime_100\train_gnnv4.py',
         '--normalized-source', $NormalizedSource,
-        '--config', 'hammertime_100\configs\train_2023_fastf1_season_gnnv4.yaml',
+        '--config', $Config,
         '--output', $Output,
         '--device', $Effective,
         '--batch-size', "$Batch", '--grad-accum', "$Accum",
