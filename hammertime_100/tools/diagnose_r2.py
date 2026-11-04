@@ -213,6 +213,171 @@ def split_baselines(per_race_labels: list[pd.DataFrame], race_ids: list[str],
     return result
 
 
+# ───────── candidate estimand: official-sector traffic delay (read-only) ─────────
+# Not used by any training path. It reports whether an FIA-timing-loop target
+# would have a higher noise ceiling than the current mini-sector target.
+
+def physical_gaps(aligned: pd.DataFrame, lap_length_m: float) -> pd.DataFrame:
+    """Vectorised gap (s) to the physically next car (circular order) per frame."""
+    frame = aligned[["TimeSec", "Driver", "Distance", "Speed", "IsValid", "IsPitLap"]].copy()
+    frame = frame[frame["IsValid"].astype("boolean").fillna(False).astype(bool)
+                  & ~frame["IsPitLap"].astype("boolean").fillna(False).astype(bool)]
+    frame["pos"] = pd.to_numeric(frame["Distance"], errors="coerce") % float(lap_length_m)
+    frame["v"] = (pd.to_numeric(frame["Speed"], errors="coerce") / 3.6).clip(lower=10.0)
+    frame = frame.dropna(subset=["pos", "v"]).sort_values(["TimeSec", "pos"], kind="stable")
+    group = frame.groupby("TimeSec", sort=False)["pos"]
+    ahead = group.shift(-1)
+    first = group.transform("first")
+    size = group.transform("size")
+    ahead = ahead.fillna(first + float(lap_length_m))  # wrap the leader-on-track to the first car
+    gap = (ahead - frame["pos"]) / frame["v"]
+    gap[size < 2] = np.inf
+    frame["gap"] = gap
+    return frame[["TimeSec", "Driver", "gap"]]
+
+
+def official_sector_table(raw_laps: pd.DataFrame, gaps: pd.DataFrame, race_id: str) -> pd.DataFrame:
+    """One row per (driver, lap, official sector) with timing-loop duration and gap stats."""
+    laps = raw_laps.copy()
+    laps["Driver"] = laps["DriverNumber"].astype(str)
+    secs = lambda column: pd.to_timedelta(laps[column]).dt.total_seconds()  # noqa: E731
+    starts = {1: secs("LapStartTime"), 2: secs("Sector1SessionTime"), 3: secs("Sector2SessionTime")}
+    ends = {1: secs("Sector1SessionTime"), 2: secs("Sector2SessionTime"), 3: secs("Sector3SessionTime")}
+    status = laps["TrackStatus"].astype(str)
+    excluded = (status.str.contains("2|4|5|6|7") | laps["PitInTime"].notna() | laps["PitOutTime"].notna()
+                | (pd.to_numeric(laps["LapNumber"], errors="coerce") <= 1)
+                | laps["Deleted"].astype("boolean").fillna(False).astype(bool)
+                | ~laps["IsAccurate"].astype("boolean").fillna(False).astype(bool))
+    rows = []
+    for sector in (1, 2, 3):
+        duration = secs(f"Sector{sector}Time")
+        rows.append(pd.DataFrame({
+            "RaceId": race_id, "Driver": laps["Driver"], "LapNumber": pd.to_numeric(laps["LapNumber"]),
+            "Stint": pd.to_numeric(laps["Stint"], errors="coerce"),
+            "TyreLife": pd.to_numeric(laps["TyreLife"], errors="coerce"), "Sector": sector,
+            "Start": starts[sector], "End": ends[sector], "Duration": duration,
+            "Excluded": excluded.to_numpy()}))
+    table = pd.concat(rows, ignore_index=True)
+    table = table[np.isfinite(table["Duration"]) & np.isfinite(table["Start"]) & np.isfinite(table["End"])
+                  & (table["End"] > table["Start"])].reset_index(drop=True)
+    min_gap = np.full(len(table), np.nan)
+    entry_gap = np.full(len(table), np.nan)
+    for driver, idx in table.groupby("Driver").groups.items():
+        driver_gaps = gaps[gaps["Driver"].astype(str) == str(driver)]
+        if driver_gaps.empty:
+            continue
+        times = driver_gaps["TimeSec"].to_numpy(float)
+        values = driver_gaps["gap"].to_numpy(float)
+        order = np.argsort(times)
+        times, values = times[order], values[order]
+        for row in idx:
+            lo, hi = np.searchsorted(times, [table.at[row, "Start"], table.at[row, "End"]])
+            if hi > lo:
+                min_gap[row] = float(np.min(values[lo:hi]))
+                entry_gap[row] = float(values[lo])
+    table["MinGap"] = min_gap
+    table["EntryGap"] = entry_gap
+    return table
+
+
+def official_sector_residuals(table: pd.DataFrame, clean_gap: float = 2.5, min_clean: int = 4) -> pd.DataFrame:
+    """Expected clean-air time per (driver, stint, sector) = a + b * stint-lap.
+
+    Within a stint TyreLife and LapNumber rise together, so a separate fuel
+    (lap) and tyre (age) slope are not identifiable; one linear stint-lap trend
+    carries both. ``ResidualInSample`` fits on all clean laps of the stint
+    (retrospective calibration, like the current target); ``ResidualCausal``
+    fits only on earlier clean laps (forecast-valid).
+    """
+    table = table.copy()
+    table["Clean"] = (~table["Excluded"]) & (table["MinGap"] > clean_gap)
+    table["ResidualInSample"] = np.nan
+    table["ResidualCausal"] = np.nan
+    for _, group in table.groupby(["Driver", "Stint", "Sector"]):
+        group = group.sort_values("LapNumber")
+        clean = group[group["Clean"]]
+        if len(clean) >= min_clean and clean["LapNumber"].nunique() >= 2:
+            slope, intercept = np.polyfit(clean["LapNumber"], clean["Duration"], 1)
+            usable = group.index[~group["Excluded"]]
+            table.loc[usable, "ResidualInSample"] = (
+                group.loc[usable, "Duration"] - (intercept + slope * group.loc[usable, "LapNumber"]))
+        for row, lap in zip(group.index, group["LapNumber"]):
+            if group.at[row, "Excluded"]:
+                continue
+            history = clean[clean["LapNumber"] < lap]
+            if len(history) >= min_clean and history["LapNumber"].nunique() >= 2:
+                slope, intercept = np.polyfit(history["LapNumber"], history["Duration"], 1)
+                table.at[row, "ResidualCausal"] = table.at[row, "Duration"] - (intercept + slope * lap)
+    return table
+
+
+def candidate_target_summary(tables: list[pd.DataFrame], race_ids: list[str]) -> dict:
+    data = pd.concat(tables, ignore_index=True)
+    summary = {"estimand": "official_sector_traffic_delay_v1 (candidate, diagnostics only)",
+               "rows": int(len(data)), "excluded_share": _finite(data["Excluded"].mean())}
+    n = len(race_ids)
+    n_train = max(1, int(n * 0.70))
+    n_val = max(1, int(n * 0.15))
+    if n_train + n_val >= n:
+        n_train, n_val = n - 2, 1
+    train_ids, test_ids = set(race_ids[:n_train]), set(race_ids[n_train + n_val:])
+    max_lap = data.groupby("RaceId")["LapNumber"].transform("max")
+    data["RaceProgress"] = data["LapNumber"] / max_lap
+    variants = []
+    for column in ("ResidualInSample", "ResidualCausal"):
+        variants.append((column, column, None))
+        # Same clip as the current target (target.clip_delta_sec) and a |y| < 2 s filter.
+        variants.append((f"{column}_clip_-2_10", column, ("clip", -2.0, 10.0)))
+        variants.append((f"{column}_abs_lt_2", column, ("filter", -2.0, 2.0)))
+    for name, column, rule in variants:
+        frame = data.dropna(subset=[column]).copy()
+        if rule is not None and rule[0] == "clip":
+            frame[column] = frame[column].clip(rule[1], rule[2])
+        elif rule is not None:
+            frame = frame[(frame[column] > rule[1]) & (frame[column] < rule[2])]
+        y = frame[column]
+        clean = frame[frame["Clean"]]
+        prev = clean[["Driver", "RaceId", "Sector", "LapNumber", column]].copy()
+        prev["LapNumber"] += 1
+        pairs = clean.merge(prev, on=["Driver", "RaceId", "Sector", "LapNumber"], suffixes=("", "_prev"))
+        result = {"rows": int(len(frame)), "std": _finite(y.std()), "skew": _finite(y.skew()),
+                  "clean_lap_to_lap_corr": (_finite(pairs[column].corr(pairs[f"{column}_prev"]))
+                                            if len(pairs) > 2 else None),
+                  "clean_pairs": int(len(pairs))}
+        for unit in ("sector", "lap"):
+            work = frame
+            if unit == "lap":
+                work = (frame.groupby(["RaceId", "Driver", "LapNumber"])
+                        .agg(y=(column, "sum"), MinGap=("MinGap", "min"), EntryGap=("EntryGap", "first"),
+                             RaceProgress=("RaceProgress", "first"), n=(column, "size"))
+                        .reset_index())
+                work = work[work["n"] == 3].assign(Sector=0)
+            else:
+                work = work.rename(columns={column: "y"})
+            train = work[work["RaceId"].isin(train_ids)]
+            test = work[work["RaceId"].isin(test_ids)]
+            if len(train) < 10 or len(test) < 10:
+                continue
+            try:
+                from sklearn.ensemble import HistGradientBoostingRegressor
+            except ImportError:
+                break
+
+            def design(frame_, gap_column):
+                gap = pd.to_numeric(frame_[gap_column], errors="coerce").clip(upper=5.0).fillna(5.0)
+                return np.column_stack([gap, frame_["Sector"].to_numpy(float),
+                                        frame_["RaceProgress"].to_numpy(float)])
+
+            for gap_column, label in (("MinGap", "contemporaneous_gap_ceiling"), ("EntryGap", "entry_state")):
+                model = HistGradientBoostingRegressor(max_iter=200, random_state=42)
+                model.fit(design(train, gap_column), train["y"])
+                pred = model.predict(design(test, gap_column))
+                result[f"{unit}_{label}_test_r2"] = _r2(test["y"], pred)
+            result[f"{unit}_test_r2_train_mean"] = _r2(test["y"], np.full(len(test), train["y"].mean()))
+        summary[name] = result
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--normalized-source", type=Path, required=True,
@@ -221,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Optional raw_sessions directory (raw_laps.parquet supplies TrackStatus).")
     parser.add_argument("--mini-sectors", type=int, default=20)
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON output path.")
+    parser.add_argument("--candidate-official-sectors", action="store_true",
+                        help="Also score the candidate official-sector target (needs --raw-sessions-dir).")
     args = parser.parse_args(argv)
 
     source = args.normalized_source.expanduser().resolve(strict=True)
@@ -229,6 +396,9 @@ def main(argv: list[str] | None = None) -> int:
               "note": "Descriptive diagnostics of authentic normalized tables; not model results.",
               "races": {}}
     per_race_labels, race_ids = [], []
+    candidate_tables = []
+    if args.candidate_official_sectors and args.raw_sessions_dir is None:
+        parser.error("--candidate-official-sectors requires --raw-sessions-dir")
     for session in sessions:
         race_id = session["race_id"]
         race_dir = source / "sessions" / safe_component(race_id)
@@ -252,12 +422,21 @@ def main(argv: list[str] | None = None) -> int:
             "drs_measurability": drs_lap_measurability(labels, args.mini_sectors),
             "yellow_flags": yellow_share(labels, raw_laps),
         }
+        if args.candidate_official_sectors:
+            full_laps_path = raw_path if raw_laps is not None else None
+            if full_laps_path is not None:
+                full_laps = pd.read_parquet(full_laps_path)
+                gaps = physical_gaps(aligned, session["lap_length_m"])
+                candidate_tables.append(official_sector_residuals(
+                    official_sector_table(full_laps, gaps, race_id)))
         per_race_labels.append(labels)
         race_ids.append(race_id)
         print(f"[diagnose_r2] {race_id}: {report['races'][race_id]['labels']['count']} labels", file=sys.stderr)
         del aligned
     if len(race_ids) >= 3:
         report["race_split_baselines"] = split_baselines(per_race_labels, race_ids)
+    if candidate_tables:
+        report["candidate_official_sector_target"] = candidate_target_summary(candidate_tables, race_ids)
     all_labels = pd.concat(per_race_labels, ignore_index=True)
     report["all_labels"] = label_statistics(all_labels)
     text = json.dumps(report, indent=2, allow_nan=False, default=str)

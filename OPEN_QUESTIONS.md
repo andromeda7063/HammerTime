@@ -32,6 +32,6 @@ Recorded 2026-10-30 (Asia/Kolkata). These require scientific or product decision
 
 ## 2026-11-04 GNNv4 notes
 
-19. **Achievable R² under the current target:** read-only diagnostics put a contemporaneous-gap explanatory ceiling at held-out R² 0.09–0.15, with clean-air lap-to-lap repeatability median r 0.19. Is the 0.68–0.82 R² gate meant for this sector-residual target, or should a reviewed target with less measurement noise (e.g. distance-rescaled sectors) be defined first?
+19. **Achievable R² under the current target:** read-only diagnostics put a contemporaneous-gap explanatory ceiling at held-out R² 0.09–0.15, with clean-air lap-to-lap repeatability median r 0.19. Is the 0.68–0.82 R² gate meant for this sector-residual target, or should a reviewed target with less measurement noise (e.g. distance-rescaled sectors) be defined first? A read-only check of an official-sector (FIA timing-loop) candidate did not raise the held-out gap ceiling (≤ 0 R²); see `hammertime_100/docs/research/gnnv4_r2_root_cause.md`.
 20. **Distance rescaling (review flag `rescale_lap_distance`):** laps integrate to a median 98.8% of circuit length. Should sector boundaries be rescaled per lap, and is the timing-line estimate from the next lap's first sample acceptable?
 21. **DRS-train gate coverage:** the complete-lap gate is almost never measurable on the stride-2 evaluation grid. GNNv4 reports a stride-1 pass and a per-sector estimate as supplementary only. Which form should be authoritative?

@@ -41,3 +41,36 @@ The pickled cohort (~527k PyG objects) needed ~12 GiB RSS with 0.38 GiB free. `c
 ## What still needs review
 
 All review flags are OFF in `configs/train_2023_fastf1_season_gnnv4.yaml`, so the target, coverage and gates match GNNv2/v3. Turning any flag on is a reviewed change; record it in `RESEARCH_CHANGELOG.md` and `ASSUMPTIONS.md`. Recommended order: `rescale_lap_distance`, then `exclude_lap1_and_yellow_targets`, then `physical_gap_for_targets`. Compare each against the frozen flags-off run and rerun `diagnose_r2.py` to see whether the noise ceiling moves.
+
+## Candidate estimand check: official-sector traffic delay (2026-11-04, read-only)
+
+A side session proposed `official_sector_traffic_delay_v1`:
+- FIA Sector1/2/3 timing-loop durations from `raw_laps.parquet`
+- an expected clean-air time per driver/stint/sector of `a + b·stint-lap` (fuel and tyre slopes cannot be separated within a stint, because tyre age and lap rise together)
+- clean air defined as a physical-order gap > 2.5 s throughout the sector
+- SC/VSC, yellow, red, pit, lap-1, deleted and inaccurate laps excluded
+
+`diagnose_r2.py --candidate-official-sectors` scores it on the same race split (`.local/research-history/r2-diagnostics-candidate-20261104.json`):
+
+| Variant (sector level) | Rows | Std (s) | Clean lap-to-lap r | Gap-ceiling test R² | Entry-state test R² |
+|---|---|---|---|---|---|
+| In-sample fit | 28,420 | 1.12 | 0.28 | −0.008 | −0.014 |
+| In-sample, clip [−2, 10] s | 28,420 | 0.65 | 0.58 | −0.090 | −0.055 |
+| In-sample, \|y\| < 2 s | 27,884 | 0.36 | 0.38 | −0.014 | −0.002 |
+| Causal (earlier laps only), \|y\| < 2 s | 13,941 | 0.35 | 0.43 | −0.146 | −0.190 |
+
+Lap totals are worse in every variant. On Italy, Spain and Hungary the residual still shows a clear, monotone traffic signal. Mean (std) by minimum gap:
+
+| Minimum gap | Mean residual (s) | Std (s) |
+|---|---|---|
+| < 0.5 s | +0.29 | 0.54 |
+| 0.5–1 s | +0.11 | 0.42 |
+| 1–2 s | +0.02 to +0.08 | ~0.3 |
+| > 2 s | 0.00 | 0.12–0.16 |
+
+Within-gap spread is large, though, and the signal does not carry over to held-out races. Only ~40% of sectors get a stint fit, because just 26% of sectors are clean and at least 4 clean laps are required. The causal fit's high raw lap-to-lap correlation (0.96) reflects trend-extrapolation drift, not repeatable signal.
+
+Conclusion: on this evidence the candidate does not raise the noise ceiling above the current target's, so step B (an opt-in target builder) is not justified as specified. Possible next diagnostics, each still read-only:
+- a race-level random-effect or field-relative reference instead of per-stint fits
+- heteroscedastic evaluation (the variance grows sharply as the gap shrinks)
+- a distance-rescaled mini-sector target (review flag `rescale_lap_distance`)
