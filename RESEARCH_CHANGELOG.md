@@ -1,5 +1,33 @@
 # Research and Change Record
 
+## GNNv5 mathematical audit and statistical redesign — 2026-11-05
+
+On branch `dev/gnnv5`.
+
+**Read-only audit findings** (`hammertime_100/docs/research/mathematical_audit.md`, `diagnose_r2.py --formulation-audit`), on the authentic 2023 labels:
+- traffic gap explains 1.5% of `mini_sector_v1` variance (95% race-bootstrap CI 1.0–2.5%), or 3.0% with sector (CI 2.4–5.7%), so the R² 0.68–0.82 gate (written before real data, in the synthetic-formula era) is unattainable;
+- the clean-air median baseline leaves a +0.0116 s/sector (+0.23 s/lap) zero-point offset;
+- label mean and std grow with sector length, and the last mini-sector shows a distance-drift artifact;
+- observed DRS-train loss (≈1.15 s/lap) exceeds the DRS gate's upper bound.
+
+**Fixes (opt-in, defaults unchanged):** typed self loops (`model.self_loop_mode`), target-sector conditioning (`circuit_context_v4`), and a cohort build lock with stale-staging cleanup plus runner wait.
+
+**Redesign:**
+- `pace_model.py` (relative-time additive pace + traffic model, Student-t IRLS, causal or in-session race effects);
+- `interaction_model.py` (leader chain, monotone boosting, censored blocking/aero likelihood);
+- `traffic_events.py` (release/catch natural experiments);
+- `wake_priors.py` (empirical-Bayes circuit transfer);
+- `following_regimes.py` (two-regime mixture);
+- `speed_deficit.py` (kinematic time-loss estimand);
+- `evaluation_protocol.py` (race-grouped CV, bootstrap CIs, noise ceiling, NLL/CRPS, lap level, conformal);
+- the `additive_v5` neural model with Student-t loss and NLL selection;
+- `configs/train_2023_fastf1_season_gnnv5.yaml`;
+- `tools/simulate_recovery.py` and `tools/traffic_study.py`.
+
+Review-gated estimands `pace_residual_v1` and `speed_deficit_v1` are wired into cohort_v4.
+
+**Verification:** synthetic recovery reproduces injected traffic bins, slopes, release effects, censoring parameters, regimes and meta-regression slopes. Only fixture tests ran (the 2 failures that already existed on `dev/gnnv3` remain). No cohort was built, and no training or traffic-study fit was run on authentic data. Gates and thresholds are unchanged; proposals are in OPEN_QUESTIONS #25–#29.
+
 ## Opt-in official-sector estimand (official_sector_v1) — 2026-11-04
 
 On branch `dev/gnnv4`. Added `hammertime_100/src/target_official.py` and selected it with `target.definition: official_sector_v1`, used only by the new `configs/train_2023_fastf1_season_gnnv4_official.yaml`. The estimand is:

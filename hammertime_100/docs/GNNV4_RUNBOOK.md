@@ -63,6 +63,22 @@ powershell -ExecutionPolicy Bypass -File hammertime_100\tools\train_gnnv4.ps1 -N
 
 Drop `--preflight-only` / `-PreflightOnly` for the full run. `test_metrics.json` then reports `"estimand": "official_sector_v1"` and lap-level physics tests over 3 sectors per lap.
 
+### GNNv5 additive model and traffic study
+
+GNNv5 (`configs/train_2023_fastf1_season_gnnv5.yaml`) uses the same launcher with `--config` (Linux) or `-Config` (Windows). It trains the additive pace + interaction model with a Student-t likelihood:
+
+```bash
+HAMMERTIME_NORMALIZED_SOURCE=<old-run>/race_cache hammertime_100/tools/train_gnnv4.sh --config hammertime_100/configs/train_2023_fastf1_season_gnnv5.yaml
+```
+
+The read-only traffic study (data-derived traffic curve, event study and gate proposals; no neural training):
+
+```bash
+uv run --frozen python hammertime_100/tools/traffic_study.py --normalized-source <old-run>/race_cache --raw-sessions-dir <raw_sessions> --output .local/research-history/traffic-study.json
+```
+
+Concurrent launches of the same cohort no longer race: the second launch waits for the first build (`--cohort-wait-hours`, default 12). Stale locks and staging folders from killed builds are cleaned automatically.
+
 ## 3. Outputs (`.local/research-history/gnnv4-<UTC>-<pid>/`)
 
 - `run.log`, `run_manifest.json`, `effective_config.yaml`

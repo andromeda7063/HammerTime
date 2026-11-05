@@ -54,6 +54,10 @@ uv run --frozen python hammertime_100/run_2023_fastf1_season.py --config hammert
 
 The runner uses the existing season-held-out protocol and unchanged evaluation gates. Do not interpret a successful preparation or training run as a performance result; record the prepared manifest and held-out evaluation before making a research claim.
 
+### GNNv5 audit and redesign
+
+A mathematical audit (`hammertime_100/docs/research/mathematical_audit.md`) found that traffic gap explains only 1–3% of mini-sector label variance, so the original R² gate is unattainable. It also found several target and model defects. GNNv5 adds a pace + traffic statistical framework, natural-experiment traffic estimates, an additive neural model with a Student-t likelihood, and a stronger evaluation protocol. See the runbook for commands. Gates are unchanged pending review (OPEN_QUESTIONS #25–#29).
+
 ### GNNv4 candidate
 
 GNNv4 adds causal in-race speed references (`circuit_context_v3`), a continuous wake edge channel (`physical_v3`), an interpretable aero wake head, a memory-mapped compact cohort, and CUDA→CPU launchers for Linux (`hammertime_100/tools/train_gnnv4.sh`) and Windows (`hammertime_100/tools/train_gnnv4.ps1`). See the [GNNv4 runbook](hammertime_100/docs/GNNV4_RUNBOOK.md) and the [R² root-cause note](hammertime_100/docs/research/gnnv4_r2_root_cause.md). No GNNv4 score has been measured.
