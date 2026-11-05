@@ -286,6 +286,71 @@ def candidate_target_summary(tables: list[pd.DataFrame], race_ids: list[str]) ->
     return summary
 
 
+# ───────── formulation audit (read-only) ─────────
+
+GAP_BINS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, np.inf)
+
+
+def explained_variance_ceiling(labels: pd.DataFrame, by_sector: bool = True) -> float | None:
+    """Var(E[y | gap bin (, mini-sector)]) / Var(y): R² of the best gap-bin predictor in-sample."""
+    frame = labels[["DeltaT_Sector", "AvgGap", "MiniSector"]].dropna()
+    if len(frame) < 3:
+        return None
+    keys = [pd.cut(frame["AvgGap"], GAP_BINS, right=False)]
+    if by_sector:
+        keys.append(frame["MiniSector"])
+    fitted = frame.groupby(keys, observed=True)["DeltaT_Sector"].transform("mean")
+    return _r2(frame["DeltaT_Sector"], fitted)
+
+
+def formulation_audit(per_race_labels: list[pd.DataFrame], race_ids: list[str],
+                      bootstrap: int = 200, seed: int = 42) -> dict:
+    """Quantify target-formulation properties with race-level bootstrap CIs."""
+    labels = pd.concat(per_race_labels, ignore_index=True)
+    y = labels["DeltaT_Sector"]
+    clean = labels["AvgGap"] > 3.0
+    rng = np.random.default_rng(seed)
+    ceilings = {"gap_only": [], "gap_and_sector": []}
+    for _ in range(bootstrap):
+        picks = rng.integers(0, len(per_race_labels), len(per_race_labels))
+        sample = pd.concat([per_race_labels[i] for i in picks], ignore_index=True)
+        ceilings["gap_only"].append(explained_variance_ceiling(sample, by_sector=False))
+        ceilings["gap_and_sector"].append(explained_variance_ceiling(sample, by_sector=True))
+
+    def ci(values):
+        values = np.asarray([v for v in values if v is not None], dtype=float)
+        return [_finite(np.quantile(values, 0.025)), _finite(np.quantile(values, 0.975))] if values.size else None
+
+    n_train = max(1, int(len(race_ids) * 0.70))
+    n_val = max(1, int(len(race_ids) * 0.15))
+    train = pd.concat(per_race_labels[:n_train], ignore_index=True)
+    test = pd.concat(per_race_labels[n_train + n_val:], ignore_index=True)
+    bins_train = pd.cut(train["AvgGap"], GAP_BINS, right=False)
+    means = train.groupby([bins_train, train["MiniSector"]], observed=True)["DeltaT_Sector"].mean()
+    keys = pd.MultiIndex.from_arrays([pd.cut(test["AvgGap"], GAP_BINS, right=False), test["MiniSector"]])
+    held_out = means.reindex(keys).fillna(train["DeltaT_Sector"].mean()).to_numpy()
+    baseline_bins = pd.qcut(labels["Baseline"], 5)
+    gap_table = labels.groupby(pd.cut(labels["AvgGap"], GAP_BINS, right=False), observed=True)["DeltaT_Sector"]
+    return {
+        "note": "Read-only properties of the existing mini_sector_v1 target; not model results.",
+        "explained_variance_ceiling": {
+            "gap_only": explained_variance_ceiling(labels, by_sector=False),
+            "gap_only_ci95_race_bootstrap": ci(ceilings["gap_only"]),
+            "gap_and_sector": explained_variance_ceiling(labels, by_sector=True),
+            "gap_and_sector_ci95_race_bootstrap": ci(ceilings["gap_and_sector"]),
+            "held_out_test_r2_gap_sector_bin_means": _r2(test["DeltaT_Sector"], held_out),
+        },
+        "zero_point": {"clean_air_mean": _finite(y[clean].mean()), "clean_air_median": _finite(y[clean].median()),
+                       "implied_offset_per_lap_s": _finite(20 * y[clean].mean())},
+        "by_gap_bin": {str(k): {"mean": _finite(v.mean()), "std": _finite(v.std()), "n": int(v.size)}
+                       for k, v in gap_table},
+        "by_baseline_quintile": {str(k): {"mean": _finite(v.mean()), "std": _finite(v.std())}
+                                 for k, v in labels.groupby(baseline_bins, observed=True)["DeltaT_Sector"]},
+        "by_mini_sector_mean": {int(k): _finite(v) for k, v in
+                                labels.groupby("MiniSector")["DeltaT_Sector"].mean().items()},
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--normalized-source", type=Path, required=True,
@@ -294,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Optional raw_sessions directory (raw_laps.parquet supplies TrackStatus).")
     parser.add_argument("--mini-sectors", type=int, default=20)
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON output path.")
+    parser.add_argument("--formulation-audit", action="store_true",
+                        help="Also report the target-formulation audit (ceiling CIs, zero point, scale, boundary).")
     parser.add_argument("--candidate-official-sectors", action="store_true",
                         help="Also score the candidate official-sector target (needs --raw-sessions-dir).")
     args = parser.parse_args(argv)
@@ -343,6 +410,8 @@ def main(argv: list[str] | None = None) -> int:
         del aligned
     if len(race_ids) >= 3:
         report["race_split_baselines"] = split_baselines(per_race_labels, race_ids)
+    if args.formulation_audit and len(race_ids) >= 3:
+        report["formulation_audit"] = formulation_audit(per_race_labels, race_ids)
     if candidate_tables:
         report["candidate_official_sector_target"] = candidate_target_summary(candidate_tables, race_ids)
     all_labels = pd.concat(per_race_labels, ignore_index=True)
