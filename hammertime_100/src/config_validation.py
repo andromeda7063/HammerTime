@@ -58,15 +58,17 @@ def validate_config(config: dict) -> None:
             raise ValueError(f"{path} must be a non-empty string.")
     if config.get("train", {}).get("loss", "mae") not in ("mae", "mse", "smooth_l1", "huber", "student_t"):
         raise ValueError("train.loss must be 'mae', 'mse', 'smooth_l1', or 'student_t'.")
-    architecture = config.get("model", {}).get("architecture", "stgnn")
+    # Non-mapping sections are reported descriptively by value() below; skip them here.
+    model_section = config.get("model") if isinstance(config.get("model"), dict) else {}
+    train_section = config.get("train") if isinstance(config.get("train"), dict) else {}
+    architecture = model_section.get("architecture", "stgnn")
     if architecture not in ("stgnn", "additive_v5"):
         raise ValueError("model.architecture must be 'stgnn' or 'additive_v5'.")
-    if config.get("train", {}).get("loss") == "student_t" and architecture != "additive_v5":
+    if train_section.get("loss") == "student_t" and architecture != "additive_v5":
         raise ValueError("train.loss='student_t' requires model.architecture='additive_v5'.")
-    if config.get("train", {}).get("selection_metric", "val_mae") not in ("val_mae", "val_nll"):
+    if train_section.get("selection_metric", "val_mae") not in ("val_mae", "val_nll"):
         raise ValueError("train.selection_metric must be 'val_mae' or 'val_nll'.")
-    if (config.get("train", {}).get("selection_metric") == "val_nll"
-            and config.get("train", {}).get("loss") != "student_t"):
+    if train_section.get("selection_metric") == "val_nll" and train_section.get("loss") != "student_t":
         raise ValueError("train.selection_metric='val_nll' requires train.loss='student_t'.")
     lr_scheduler = config.get("train", {}).get("lr_scheduler", "none")
     if lr_scheduler not in ("none", "plateau", "cosine"):
