@@ -151,8 +151,10 @@ def validate_config(config: dict) -> None:
             raise ValueError("model.aero_head must be a boolean.")
         if config["model"]["aero_head"] and (
                 typed_edge_schema != "physical_v3"
-                or config.get("graph", {}).get("node_feature_schema") != "circuit_context_v3"):
-            raise ValueError("model.aero_head requires physical_v3 edges and circuit_context_v3 nodes.")
+                or config.get("graph", {}).get("node_feature_schema") not in ("circuit_context_v3", "circuit_context_v4")):
+            raise ValueError("model.aero_head requires physical_v3 edges and circuit_context_v3/v4 nodes.")
+    if config.get("model", {}).get("self_loop_mode", "legacy") not in ("legacy", "no_proximity", "none"):
+        raise ValueError("model.self_loop_mode must be 'legacy', 'no_proximity', or 'none'.")
     if "predict_future_speed" in config.get("model", {}) and not isinstance(
             config["model"]["predict_future_speed"], bool):
         raise ValueError("model.predict_future_speed must be a boolean.")
@@ -180,7 +182,8 @@ def validate_config(config: dict) -> None:
             raise ValueError("model.temporal_dilations must provide a receptive field covering data.window_size.")
     graph_cfg = value("graph")
     node_schema = graph_cfg.get("node_feature_schema", "legacy_v1")
-    if node_schema not in ("legacy_v1", "circuit_context_v1", "circuit_context_v2", "circuit_context_v3"):
+    if node_schema not in ("legacy_v1", "circuit_context_v1", "circuit_context_v2", "circuit_context_v3",
+                           "circuit_context_v4"):
         raise ValueError("graph.node_feature_schema must be 'legacy_v1', 'circuit_context_v1', "
                          "'circuit_context_v2', or 'circuit_context_v3'.")
     edge_schema = graph_cfg.get("edge_feature_schema", "scalar_rbf")
@@ -199,9 +202,10 @@ def validate_config(config: dict) -> None:
             or any(not isinstance(item, str) or not item.strip() for item in categories)
             or len({item.upper() for item in categories}) != len(categories)):
         raise ValueError("graph.compound_categories must contain distinct, non-empty strings.")
-    from context_features import CONTEXT_V3_FEATURES
+    from context_features import CONTEXT_V3_FEATURES, CONTEXT_V4_FEATURES
     context_extra = {"circuit_context_v1": 10, "circuit_context_v2": 11,
-                     "circuit_context_v3": len(CONTEXT_V3_FEATURES)}.get(node_schema, 0)
+                     "circuit_context_v3": len(CONTEXT_V3_FEATURES),
+                     "circuit_context_v4": len(CONTEXT_V4_FEATURES)}.get(node_schema, 0)
     expected_node_dim = (4 + len(categories)) + context_extra
     if value("model.in_dim") != expected_node_dim:
         raise ValueError(
@@ -231,7 +235,7 @@ def validate_config(config: dict) -> None:
             if item is not None and (isinstance(item, bool) or not isinstance(item, (int, float))
                                      or not math.isfinite(item) or item < minimum):
                 raise ValueError(f"Invalid target.official.{key}: {item!r}")
-        if graph_cfg.get("node_feature_schema") != "circuit_context_v3":
+        if graph_cfg.get("node_feature_schema") not in ("circuit_context_v3", "circuit_context_v4"):
             raise ValueError("target.definition='official_sector_v1' is supported by the cohort_v4 "
                              "path only (graph.node_feature_schema='circuit_context_v3').")
         flags = config.get("review_flags") or {}

@@ -226,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resume", action="store_true", help="Continue an interrupted run in --output.")
     parser.add_argument("--preflight-only", action="store_true",
                         help="Verify sources, cohort status, memory and model construction; no build or training.")
+    parser.add_argument("--cohort-wait-hours", type=float, default=12.0,
+                        help="How long to wait when another process is building the same cohort.")
     parser.add_argument("--skip-dense-test", action="store_true",
                         help="Skip the supplementary stride-1 test pass.")
     parser.add_argument("--no-verify-cohort-hashes", action="store_true",
@@ -296,10 +298,26 @@ def main(argv: list[str] | None = None) -> int:
         LOG.info("Preflight: normalized source verified (%d races); cohort %s would be built on the first run.",
                  len(aligned_paths), cohort_dir)
     else:
+        from cohort_v4 import CohortBuildInProgress
         LOG.info("Building cohort_v4 at %s from %s", cohort_dir, normalized_source)
-        build_compact_cohort(normalized_source, config, cohort_dir, raw_sessions_dir=args.raw_sessions_dir,
-                             headroom_fraction=headroom)
-        cohort = CompactCohort(cohort_dir, verify_hashes=False)
+        try:
+            build_compact_cohort(normalized_source, config, cohort_dir, raw_sessions_dir=args.raw_sessions_dir,
+                                 headroom_fraction=headroom)
+            cohort = CompactCohort(cohort_dir, verify_hashes=False)
+        except (CohortBuildInProgress, FileExistsError) as exc:
+            # A concurrent launch owns the build: wait for it rather than racing it.
+            LOG.warning("%s Waiting for the other build to finish (up to %.0f h).", exc, args.cohort_wait_hours)
+            deadline = time.monotonic() + args.cohort_wait_hours * 3600
+            while not (cohort_dir / "cohort_manifest.json").is_file():
+                if time.monotonic() > deadline:
+                    LOG.error("Timed out waiting for cohort %s.", cohort_dir)
+                    return 4
+                lock = cohort_dir.parent / f".{cohort_dir.name}.lock"
+                if not lock.exists() and not (cohort_dir / "cohort_manifest.json").is_file():
+                    LOG.error("The other cohort build stopped without producing %s; rerun to rebuild.", cohort_dir)
+                    return 4
+                time.sleep(30)
+            cohort = CompactCohort(cohort_dir, verify_hashes=not args.no_verify_cohort_hashes)
 
     num_nodes = int(cohort.manifest["num_nodes"]) if cohort else int(config["graph"]["num_nodes"])
     try:

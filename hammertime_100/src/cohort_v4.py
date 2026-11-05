@@ -48,7 +48,7 @@ from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 from torch_geometric.data import Data
 
-from context_features import (CONTEXT_V3_SCHEMA, feature_names, feature_schema_metadata,
+from context_features import (CAUSAL_SCHEMAS, feature_names, feature_schema_metadata,
                               node_feature_schema, prepare_context_features)
 from dataset import _build_windowed_samples_one_race, _partition_races, collate_st_graph_windows
 from graph import aero_raw_columns, build_race_graph_snapshots
@@ -129,6 +129,52 @@ def _git_head() -> str | None:
                               capture_output=True, text=True, timeout=10).stdout.strip() or None
     except Exception:
         return None
+
+
+# ───────────────────────────── build lock ──────────────────────────────
+
+class CohortBuildInProgress(RuntimeError):
+    """Another live process is building the same cohort directory."""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        import psutil
+        return bool(psutil.pid_exists(int(pid)))
+    except Exception:  # pragma: no cover
+        return True
+
+
+def acquire_build_lock(output_dir: Path) -> Path:
+    """Exclusive lock beside ``output_dir``; stale locks and staging folders are cleaned.
+
+    A lock is stale when its process no longer exists on this host. Concurrent
+    launches therefore cannot race on the final rename, and a killed build's
+    half-written staging folder never blocks later builds.
+    """
+    lock = output_dir.parent / f".{output_dir.name}.lock"
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    for _attempt in range(2):
+        try:
+            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                owner = json.loads(lock.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                owner = {}
+            if owner.get("host") == platform.node() and _pid_alive(owner.get("pid", -1)):
+                raise CohortBuildInProgress(
+                    f"cohort {output_dir.name} is being built by pid {owner.get('pid')} (lock {lock}).")
+            logger.warning("Removing stale cohort build lock %s (owner %s).", lock, owner)
+            lock.unlink(missing_ok=True)
+            continue
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"pid": os.getpid(), "host": platform.node(), "started_unix": time.time()}, handle)
+        for stale in output_dir.parent.glob(f".{output_dir.name}.staging-*"):
+            logger.warning("Removing stale cohort staging folder %s.", stale)
+            shutil.rmtree(stale, ignore_errors=True)
+        return lock
+    raise CohortBuildInProgress(f"Could not acquire cohort build lock {lock}.")
 
 
 # ─────────────────────────── memory preflight ─────────────────────────
@@ -334,8 +380,8 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
     config = copy.deepcopy(config)
     validate_config(config)
     schema = node_feature_schema(config)
-    if schema != CONTEXT_V3_SCHEMA:
-        raise ValueError("cohort_v4 is built for graph.node_feature_schema='circuit_context_v3'.")
+    if schema not in CAUSAL_SCHEMAS:
+        raise ValueError("cohort_v4 is built for graph.node_feature_schema='circuit_context_v3' or 'circuit_context_v4'.")
     edge_schema = config["graph"]["edge_feature_schema"]
     edge_dim = len(EDGE_FEATURES_BY_SCHEMA[edge_schema])
     flags = review_flags(config)
@@ -367,7 +413,10 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
         sessions_by_race[str(spec["race_id"])] = {"circuit_id": str(spec["circuit_id"]),
                                                   "lap_length_m": float(spec["lap_length_m"])}
 
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    lock = acquire_build_lock(output_dir)
+    if output_dir.exists():
+        lock.unlink(missing_ok=True)
+        raise FileExistsError(f"Compact cohort output already exists: {output_dir}")
     staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.staging-", dir=output_dir.parent))
     try:
         races_meta, file_hashes = [], {}
@@ -393,7 +442,8 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
             contextual = prepare_context_features(aligned, {race_id: sessions_by_race[race_id]},
                                                   sample_hz=float(config["preprocess"]["sample_hz"]),
                                                   mini_sectors=int(config["track"]["mini_sectors"]),
-                                                  schema=schema)
+                                                  schema=schema,
+                                                  target_horizon_sec=K / float(config["preprocess"]["sample_hz"]))
             del aligned
             snapshots, driver_to_idx = build_race_graph_snapshots(contextual, race_config)
             del contextual
@@ -461,6 +511,8 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def _split_races(races_meta: list[dict], config: dict) -> dict:

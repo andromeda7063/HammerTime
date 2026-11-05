@@ -151,6 +151,7 @@ class HammerTimeSTGNN(nn.Module):
         own_car_branch: bool = False,
         own_car_hidden_dim: int = 32,
         aero_head: bool = False,
+        self_loop_mode: str = "legacy",
     ):
         super().__init__()
         if hidden_dim <= 0 or gat_heads <= 0 or hidden_dim % gat_heads != 0:
@@ -212,6 +213,16 @@ class HammerTimeSTGNN(nn.Module):
         if aero_head and edge_feature_schema != "physical_v3":
             raise ValueError("aero_head requires graph.edge_feature_schema=physical_v3.")
         self.aero_head = AeroWakeHead() if aero_head else None
+        # Self-loop attributes for the GAT path:
+        # - "legacy": RBF = 1 (a 0 s gap) beside 0 in z-scored gap/closing-speed
+        #   columns (= the mean gap): every car looks like it follows a car at 0 s.
+        # - "no_proximity": RBF = 0 and wake channels 0, i.e. "no car ahead".
+        # - "none": no self loops (requires residual=True so a car keeps its state).
+        if self_loop_mode not in ("legacy", "no_proximity", "none"):
+            raise ValueError("self_loop_mode must be 'legacy', 'no_proximity', or 'none'.")
+        if self_loop_mode == "none" and not residual and spatial_encoder == "gat":
+            raise ValueError("self_loop_mode='none' requires residual=True for the GAT encoder.")
+        self.self_loop_mode = self_loop_mode
         head_dim = hidden_dim // gat_heads
 
         # Stage 1: Linear Input Projection
@@ -416,6 +427,14 @@ class HammerTimeSTGNN(nn.Module):
             loop_attr[:, 0] = 1.0
             loop_attr[:, 3] = coverage[0]
 
+        if self.self_loop_mode == "no_proximity":
+            loop_attr = loop_attr.clone()
+            loop_attr[:, 0] = 0.0
+            if loop_attr.size(1) > 4:
+                loop_attr[:, 4:] = 0.0
+        elif self.self_loop_mode == "none":
+            loop_index = loop_index[:, :0]
+            loop_attr = loop_attr[:0]
         if edge_index is None or edge_index.size(1) == 0:
             return loop_index, loop_attr
         edge_index = edge_index.to(device)
@@ -705,6 +724,7 @@ def create_model(config: dict) -> HammerTimeSTGNN:
         own_car_branch=bool(m_cfg.get("own_car_branch", False)),
         own_car_hidden_dim=m_cfg.get("own_car_hidden_dim", 32),
         aero_head=bool(m_cfg.get("aero_head", False)),
+        self_loop_mode=str(m_cfg.get("self_loop_mode", "legacy")),
     )
 
 

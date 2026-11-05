@@ -17,7 +17,7 @@ import torch
 from torch_geometric.data import Data
 import yaml
 from context_features import build_node_feature_vector as _build_context_node_feature_vector
-from context_features import CONTEXT_V3_SCHEMA, feature_names, resolve_feature_schema
+from context_features import CAUSAL_SCHEMAS, feature_names, resolve_feature_schema
 from physical_graph import (
     EDGE_FEATURES_BY_SCHEMA,
     PhysicalEdgeSet,
@@ -128,7 +128,7 @@ def build_race_graph_snapshots(aligned_df: pd.DataFrame, config: dict):
         raise ValueError("graph.num_nodes must be positive.")
     node_names = feature_names(node_feature_schema, compound_categories)
     node_dim = len(node_names)
-    aero_columns = (aero_raw_columns(node_names) if node_feature_schema == CONTEXT_V3_SCHEMA else None)
+    aero_columns = (aero_raw_columns(node_names) if node_feature_schema in CAUSAL_SCHEMAS else None)
     expected_dim = config.get("model", {}).get("in_dim")
     if expected_dim is not None and expected_dim != node_dim:
         raise ValueError(
@@ -329,9 +329,14 @@ def build_race_graph_snapshots(aligned_df: pd.DataFrame, config: dict):
 
 
 def aero_raw_columns(node_names) -> tuple[int, int, int]:
-    """Indices of (Speed, abs_curvature, DRSActive) in a circuit_context_v3 node vector."""
+    """Indices of (Speed, curvature, DRSActive) for the aero head.
+
+    circuit_context_v4 supplies the target sector's reference curvature (the
+    sector the label measures); v3 falls back to the current-frame curvature.
+    """
     names = list(node_names)
-    return names.index("Speed"), names.index("abs_curvature"), names.index("DRSActive")
+    curvature = "TargetSectorCurvature" if "TargetSectorCurvature" in names else "abs_curvature"
+    return names.index("Speed"), names.index(curvature), names.index("DRSActive")
 
 
 def _configured_lap_lengths(config: dict) -> dict[str, float]:

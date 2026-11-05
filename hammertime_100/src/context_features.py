@@ -19,7 +19,9 @@ LEGACY_SCHEMA = "legacy_v1"
 CONTEXT_SCHEMA = "circuit_context_v1"
 CONTEXT_V2_SCHEMA = "circuit_context_v2"
 CONTEXT_V3_SCHEMA = "circuit_context_v3"
-CONTEXT_SCHEMAS = (CONTEXT_SCHEMA, CONTEXT_V2_SCHEMA, CONTEXT_V3_SCHEMA)
+CONTEXT_V4_SCHEMA = "circuit_context_v4"
+CONTEXT_SCHEMAS = (CONTEXT_SCHEMA, CONTEXT_V2_SCHEMA, CONTEXT_V3_SCHEMA, CONTEXT_V4_SCHEMA)
+CAUSAL_SCHEMAS = (CONTEXT_V3_SCHEMA, CONTEXT_V4_SCHEMA)
 ALL_SCHEMAS = (LEGACY_SCHEMA, *CONTEXT_SCHEMAS)
 
 DEFAULT_COMPOUNDS = ("SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET")
@@ -68,6 +70,16 @@ CONTEXT_V3_FEATURES = (
     "RaceProgress",
     "StintLap",
 )
+# circuit_context_v4 adds descriptors of the *target* mini-sector: the sector
+# the car is projected to enter after the forecast horizon, which is what the
+# label measures. All references are causal (earlier completed passes).
+CONTEXT_V4_FEATURES = CONTEXT_V3_FEATURES + (
+    "TargetSectorSin",
+    "TargetSectorCos",
+    "TargetSectorRefSpeed",
+    "TargetSectorCurvature",
+    "TargetSectorRefAvailable",
+)
 RATIO_FEATURES = frozenset({
     "SpeedRatioToTrainReference", "SpeedRatioToOwnRaceReference", "SpeedRatioToFieldRaceReference",
 })
@@ -109,6 +121,8 @@ def feature_names(
         names += CONTEXT_V2_FEATURES
     elif schema == CONTEXT_V3_SCHEMA:
         names += CONTEXT_V3_FEATURES
+    elif schema == CONTEXT_V4_SCHEMA:
+        names += CONTEXT_V4_FEATURES
     return tuple(names)
 
 
@@ -145,6 +159,11 @@ def feature_schema_metadata(
         "FieldReferenceAvailable": "binary 0/1",
         "RaceProgress": "LapNumber / maximum observed race lap, in [0, 1]",
         "StintLap": "laps completed since this car's last pit lap in the race",
+        "TargetSectorSin": "sin of projected target mini-sector phase",
+        "TargetSectorCos": "cos of projected target mini-sector phase",
+        "TargetSectorRefSpeed": "km/h; field median pass speed of the target sector (earlier passes); 0 if unavailable",
+        "TargetSectorCurvature": "1/m; field median |curvature| of the target sector (earlier passes)",
+        "TargetSectorRefAvailable": "binary 0/1",
     }
     for category in categories:
         units[f"Compound_{category}"] = "one-hot indicator"
@@ -161,7 +180,7 @@ def feature_schema_metadata(
                 f"{OWN_REFERENCE_PASSES} completed passes of the mini-sector; field = median of the last "
                 f"{FIELD_REFERENCE_PASSES} completed passes by any car; only passes whose exit time is "
                 "strictly before the frame are used; pit, safety-car and invalid rows are excluded"
-                if schema == CONTEXT_V3_SCHEMA else None)
+                if schema in CAUSAL_SCHEMAS else None)
         ),
     }
 
@@ -210,6 +229,7 @@ def prepare_context_features(
     sample_hz: float = 4.0,
     mini_sectors: int = 20,
     schema: str = CONTEXT_SCHEMA,
+    target_horizon_sec: float = 1.25,
 ) -> pd.DataFrame:
     """Attach causal context columns without changing input rows or their order.
 
@@ -335,9 +355,11 @@ def prepare_context_features(
 
     result["SpeedDeltaToTrainReference"] = 0.0
     result["ReferenceAvailable"] = 0.0
-    if schema == CONTEXT_V3_SCHEMA:
+    if schema in CAUSAL_SCHEMAS:
         result = add_causal_race_references(result)
         result = add_race_progress_features(result)
+    if schema == CONTEXT_V4_SCHEMA:
+        result = add_target_sector_features(result, mini_sectors, target_horizon_sec)
     return result
 
 
@@ -369,23 +391,27 @@ def _sector_passes(frame: pd.DataFrame) -> pd.DataFrame:
         "MiniSector": pd.to_numeric(frame["MiniSector"], errors="coerce").to_numpy(dtype=float)[usable].astype(int),
         "TimeSec": pd.to_numeric(frame["TimeSec"], errors="coerce").to_numpy(dtype=float)[usable],
         "Speed": pd.to_numeric(frame["Speed"], errors="coerce").to_numpy(dtype=float)[usable],
+        "Curvature": (pd.to_numeric(frame["abs_curvature"], errors="coerce").to_numpy(dtype=float)[usable]
+                      if "abs_curvature" in frame else np.zeros(int(usable.sum()))),
     })
     if work.empty:
-        return work.assign(PassSpeed=pd.Series(dtype=float), ExitTimeSec=pd.Series(dtype=float))
+        return work.assign(PassSpeed=pd.Series(dtype=float), PassCurvature=pd.Series(dtype=float),
+                           ExitTimeSec=pd.Series(dtype=float))
     passes = (work.groupby(["RaceId", "Driver", "LapNumber", "MiniSector"], sort=False)
-              .agg(PassSpeed=("Speed", "mean"), ExitTimeSec=("TimeSec", "max"))
+              .agg(PassSpeed=("Speed", "mean"), PassCurvature=("Curvature", "median"),
+                   ExitTimeSec=("TimeSec", "max"))
               .reset_index())
     return passes
 
 
 def _asof_reference(frame: pd.DataFrame, passes: pd.DataFrame, by: list[str],
-                    window: int, column: str) -> np.ndarray:
+                    window: int, column: str, value_column: str = "PassSpeed") -> np.ndarray:
     """Rolling median of the last ``window`` passes, joined strictly backward in time."""
     values = np.full(len(frame), np.nan, dtype=float)
     if passes.empty:
         return values
     ordered = passes.sort_values([*by, "ExitTimeSec"], kind="stable").copy()
-    ordered[column] = (ordered.groupby(by, sort=False)["PassSpeed"]
+    ordered[column] = (ordered.groupby(by, sort=False)[value_column]
                        .transform(lambda series: series.rolling(window, min_periods=1).median()))
     reference = ordered[[*by, "ExitTimeSec", column]].rename(columns={"ExitTimeSec": "TimeSec"})
     reference = reference.sort_values("TimeSec", kind="stable")
@@ -436,6 +462,41 @@ def add_causal_race_references(frame: pd.DataFrame) -> pd.DataFrame:
     result["OwnReferenceAvailable"] = own_ok.astype(np.float32)
     result["SpeedRatioToFieldRaceReference"] = field_ratio
     result["FieldReferenceAvailable"] = field_ok.astype(np.float32)
+    return result
+
+
+def add_target_sector_features(frame: pd.DataFrame, mini_sectors: int = 20,
+                               horizon_sec: float = 1.25) -> pd.DataFrame:
+    """Describe the mini-sector the car is projected to enter after ``horizon_sec``.
+
+    The projection uses only the current position and speed. Reference speed
+    and curvature of that sector come from earlier completed passes by any car
+    (strictly before the frame), so the features are causal.
+    """
+    result = frame
+    lap_length = pd.to_numeric(result["lap_length_m"], errors="coerce").to_numpy(dtype=float)
+    distance = pd.to_numeric(result["Distance"], errors="coerce").to_numpy(dtype=float)
+    speed = pd.to_numeric(result["Speed"], errors="coerce").to_numpy(dtype=float) / 3.6
+    projected = np.where(np.isfinite(distance) & np.isfinite(speed) & (lap_length > 0),
+                         np.mod(distance + speed * float(horizon_sec), np.where(lap_length > 0, lap_length, 1.0)),
+                         np.nan)
+    sector = np.floor(projected / (lap_length / int(mini_sectors)))
+    sector = np.where(np.isfinite(sector), np.clip(sector, 0, int(mini_sectors) - 1), -1).astype(int)
+    phase = 2.0 * np.pi * (sector + 0.5) / float(mini_sectors)
+    result["TargetSectorSin"] = np.where(sector >= 0, np.sin(phase), 0.0).astype(np.float32)
+    result["TargetSectorCos"] = np.where(sector >= 0, np.cos(phase), 0.0).astype(np.float32)
+    passes = _sector_passes(result)
+    query = result[["RaceId", "TimeSec"]].copy()
+    query["MiniSector"] = sector
+    speed_ref = _asof_reference(query, passes, ["RaceId", "MiniSector"], FIELD_REFERENCE_PASSES,
+                                "_target_speed", "PassSpeed")
+    curvature_ref = _asof_reference(query, passes, ["RaceId", "MiniSector"], FIELD_REFERENCE_PASSES,
+                                    "_target_curv", "PassCurvature")
+    available = np.isfinite(speed_ref) & (sector >= 0)
+    result["TargetSectorRefSpeed"] = np.where(available, speed_ref, 0.0).astype(np.float32)
+    result["TargetSectorCurvature"] = np.where(available & np.isfinite(curvature_ref),
+                                               curvature_ref, 0.0).astype(np.float32)
+    result["TargetSectorRefAvailable"] = available.astype(np.float32)
     return result
 
 
@@ -633,9 +694,9 @@ def build_node_feature_vector(
             else:
                 extra.append(value)
         values.extend(extra)
-    elif feature_schema == CONTEXT_V3_SCHEMA:
+    elif feature_schema in CAUSAL_SCHEMAS:
         extra = []
-        for name in CONTEXT_V3_FEATURES:
+        for name in (CONTEXT_V3_FEATURES if feature_schema == CONTEXT_V3_SCHEMA else CONTEXT_V4_FEATURES):
             default = 1.0 if name in RATIO_FEATURES else 0.0
             value = _finite(row.get(name, default))
             extra.append(default if value is None else value)
