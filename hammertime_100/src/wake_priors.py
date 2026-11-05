@@ -23,9 +23,10 @@ def circuit_descriptors(table: pd.DataFrame) -> pd.DataFrame:
     """Per-race descriptors from a sector table: mean / spread of sector reference speed proxies."""
     ref = table.groupby(["RaceId", "MiniSector"])["Duration"].median().rename("ref").reset_index()
     stats = ref.groupby("RaceId")["ref"].agg(["mean", "std"])
-    stats["short_sector_share"] = ref.assign(short=ref["ref"] < ref.groupby("RaceId")["ref"].transform("median"))\
-        .groupby("RaceId")["short"].mean()
-    stats.columns = ["sector_time_mean", "sector_time_std", "short_sector_share"]
+    stats.columns = ["sector_time_mean", "sector_time_std"]
+    # Spread of mini-sector durations relative to their mean: higher for tracks
+    # that mix slow corners with long straights.
+    stats["sector_time_cv"] = stats["sector_time_std"] / stats["sector_time_mean"]
     return stats
 
 
@@ -51,13 +52,13 @@ def empirical_bayes(theta: np.ndarray, se: np.ndarray, x: np.ndarray) -> dict:
     x = np.column_stack([np.ones(len(theta)), np.asarray(x, float)]) if np.ndim(x) else np.ones((len(theta), 1))
     w = 1.0 / se ** 2
     xtwx = x.T @ (w[:, None] * x)
-    beta_fixed = np.linalg.solve(xtwx, x.T @ (w * theta))
+    beta_fixed = np.linalg.pinv(xtwx) @ (x.T @ (w * theta))  # pinv tolerates collinear descriptors
     q = float(np.sum(w * (theta - x @ beta_fixed) ** 2))
     k, p = len(theta), x.shape[1]
-    trace = np.sum(w) - np.trace(np.linalg.solve(xtwx, x.T @ ((w ** 2)[:, None] * x)))
+    trace = np.sum(w) - np.trace(np.linalg.pinv(xtwx) @ (x.T @ ((w ** 2)[:, None] * x)))
     tau2 = max(0.0, (q - (k - p)) / trace) if trace > 0 else 0.0
     w_star = 1.0 / (se ** 2 + tau2)
-    cov_beta = np.linalg.inv(x.T @ (w_star[:, None] * x))
+    cov_beta = np.linalg.pinv(x.T @ (w_star[:, None] * x))
     beta = cov_beta @ (x.T @ (w_star * theta))
     prior = x @ beta
     shrink = tau2 / (tau2 + se ** 2) if tau2 > 0 else np.zeros_like(se)

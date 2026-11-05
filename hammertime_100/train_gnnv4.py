@@ -137,7 +137,7 @@ def evaluate_run(model, loaders, config, device, checkpoint, out_dir: Path, coho
                           validate_clean_air_physics, validate_drs_train_physics)
     import pandas as pd
 
-    train_loader, _, test_loader = loaders
+    train_loader, val_loader, test_loader = loaders
     model.load_state_dict(checkpoint["model_state_dict"])
     validate_checkpoint_edge_scaler(checkpoint, model, test_loader)
     saved = checkpoint.get("feature_scaler") or {}
@@ -181,6 +181,21 @@ def evaluate_run(model, loaders, config, device, checkpoint, out_dir: Path, coho
             "metrics": compute_metrics(dense_true, dense_pred),
             "physics_tests": gates(dense_records),
         }
+    # Evaluation protocol (supplementary): race-bootstrap CIs, noise ceiling,
+    # Student-t NLL/CRPS, lap-level error, curve calibration, and conformal lap
+    # intervals calibrated on validation races (never on test races).
+    from evaluation_protocol import evaluation_report
+    _, _, val_records = predict_test_set(model, val_loader, device)
+    combined = pd.DataFrame(val_records + records)
+    protocol = evaluation_report(pd.DataFrame(records), train_targets, draws=200)
+    if val_records:
+        from evaluation_protocol import race_grouped_conformal
+        validation_races = sorted({str(r["RaceId"]) for r in val_records})
+        protocol["conformal_lap_90_calibrated_on_validation"] = race_grouped_conformal(
+            combined, validation_races, alpha=0.1, unit="lap")
+    supplementary["evaluation_protocol"] = protocol
+    if getattr(model, "last_components", None) is not None:
+        supplementary["additive_components_note"] = "model.architecture=additive_v5: mu = pace + interaction"
     report = {
         "metrics": metrics, "physics_tests": gates(records), "supplementary": supplementary,
         "aero_coefficients": model.aero_coefficients() if hasattr(model, "aero_coefficients") else None,

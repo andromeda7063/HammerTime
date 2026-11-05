@@ -195,5 +195,19 @@ class NovelComponentTests(unittest.TestCase):
         self.assertEqual(summarize_events(events, draws=20)["events"], 1)
 
 
+
+class TrafficStudyTests(unittest.TestCase):
+    def test_study_runs_on_simulated_tables(self):
+        from traffic_study import study
+        table, _ = simulate_season(races=5, drivers=10, laps=30, seed=6)
+        table["Leader"] = "0"
+        tables = {race: frame.reset_index(drop=True) for race, frame in table.groupby("RaceId")}
+        report = study(tables, sorted(tables), bootstrap=3)
+        self.assertEqual(len(report["train_races"]), 3)
+        self.assertIn("seconds_per_sector", report["pace_traffic_curve"])
+        self.assertIn("release_traffic_loss_seconds_per_lap", report["gate_proposals"])
+        self.assertGreater(report["pace_traffic_curve"]["relative"][0], report["pace_traffic_curve"]["relative"][-1])
+
+
 if __name__ == "__main__":
     unittest.main()

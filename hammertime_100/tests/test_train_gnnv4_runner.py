@@ -65,6 +65,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("r2_score", report["metrics"])
         self.assertEqual(report["device"], "cpu")
         self.assertIn("dense_test_stride1", report["supplementary"])
+        protocol = report["supplementary"]["evaluation_protocol"]
+        self.assertIn("ci95", protocol["r2"])
+        self.assertIn("conformal_lap_90_calibrated_on_validation", protocol)
         self.assertIn("corner_loss_a", report["aero_coefficients"])
         cohorts = list((self.root / "cohorts").iterdir())
         self.assertEqual(len(cohorts), 1)
@@ -73,6 +76,22 @@ class RunnerTests(unittest.TestCase):
             code = train_gnnv4.main(self._argv(self.root / "run2", "--device", "cpu", "--skip-dense-test"))
         self.assertEqual(code, 0)
         self.assertEqual(len(list((self.root / "cohorts").iterdir())), 1)
+
+    def test_gnnv5_additive_config_runs_end_to_end(self):
+        config = yaml.safe_load((HERE / "configs" / "train_2023_fastf1_season_gnnv5.yaml").read_text())
+        for key in ("graph", "track"):
+            config[key].update({k: v for k, v in self.config[key].items() if k in ("num_nodes", "lap_length_m")})
+        config["auxiliary"]["future_speed_enabled"] = False
+        config["model"]["predict_future_speed"] = False
+        config["train"].update({"batch_size": 4, "max_epochs": 1, "grad_accum_steps": 1, "lr_scheduler": "none"})
+        path = self.root / "v5.yaml"
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        argv = self._argv(self.root / "v5run", "--device", "cpu", "--skip-dense-test")
+        argv[argv.index("--config") + 1] = str(path)
+        with patch.object(cohort_v4, "_read_source", self._source):
+            self.assertEqual(train_gnnv4.main(argv), 0)
+        report = json.loads((self.root / "v5run" / "test_metrics.json").read_text(encoding="utf-8"))
+        self.assertIn("additive_components_note", report["supplementary"])
 
     def test_existing_output_requires_resume(self):
         (self.root / "taken").mkdir()
