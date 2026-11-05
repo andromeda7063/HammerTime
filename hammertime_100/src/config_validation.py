@@ -56,8 +56,18 @@ def validate_config(config: dict) -> None:
                  "train.checkpoint_path"):
         if not isinstance(value(path), str) or not value(path).strip():
             raise ValueError(f"{path} must be a non-empty string.")
-    if config.get("train", {}).get("loss", "mae") not in ("mae", "mse", "smooth_l1", "huber"):
-        raise ValueError("train.loss must be 'mae', 'mse', or 'smooth_l1'.")
+    if config.get("train", {}).get("loss", "mae") not in ("mae", "mse", "smooth_l1", "huber", "student_t"):
+        raise ValueError("train.loss must be 'mae', 'mse', 'smooth_l1', or 'student_t'.")
+    architecture = config.get("model", {}).get("architecture", "stgnn")
+    if architecture not in ("stgnn", "additive_v5"):
+        raise ValueError("model.architecture must be 'stgnn' or 'additive_v5'.")
+    if config.get("train", {}).get("loss") == "student_t" and architecture != "additive_v5":
+        raise ValueError("train.loss='student_t' requires model.architecture='additive_v5'.")
+    if config.get("train", {}).get("selection_metric", "val_mae") not in ("val_mae", "val_nll"):
+        raise ValueError("train.selection_metric must be 'val_mae' or 'val_nll'.")
+    if (config.get("train", {}).get("selection_metric") == "val_nll"
+            and config.get("train", {}).get("loss") != "student_t"):
+        raise ValueError("train.selection_metric='val_nll' requires train.loss='student_t'.")
     lr_scheduler = config.get("train", {}).get("lr_scheduler", "none")
     if lr_scheduler not in ("none", "plateau", "cosine"):
         raise ValueError("train.lr_scheduler must be 'none', 'plateau', or 'cosine'.")

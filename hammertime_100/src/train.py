@@ -230,6 +230,19 @@ def masked_smooth_l1_loss(preds: torch.Tensor, targets: torch.Tensor, masks: tor
     return nn.functional.smooth_l1_loss(preds[valid], targets[valid], beta=beta, reduction="mean")
 
 
+def masked_student_t_nll(preds: torch.Tensor, log_scale: torch.Tensor, targets: torch.Tensor,
+                         masks: torch.Tensor, nu: float = 4.0) -> torch.Tensor:
+    """Mean Student-t negative log-likelihood over active targets (location preds, scale exp(log_scale))."""
+    valid = masks.bool() & torch.isfinite(targets)
+    if not valid.any():
+        return preds.sum() * 0.0
+    z = (targets[valid] - preds[valid]) / torch.exp(log_scale[valid])
+    nu_t = torch.as_tensor(nu, dtype=preds.dtype, device=preds.device)
+    log_norm = (torch.lgamma((nu_t + 1) / 2) - torch.lgamma(nu_t / 2)
+                - 0.5 * torch.log(nu_t * torch.pi))
+    return (-(log_norm - log_scale[valid] - (nu_t + 1) / 2 * torch.log1p(z ** 2 / nu_t))).mean()
+
+
 def masked_auxiliary_speed_loss(preds: torch.Tensor, targets_kph: torch.Tensor,
                                 masks: torch.Tensor, scale_kph: float,
                                 beta: float = 1.0) -> torch.Tensor:
@@ -270,6 +283,10 @@ def evaluate_val_metrics(model: nn.Module, val_loader, device: torch.device) -> 
             y_sum += float(truth.sum())
             y_sq_sum += float(truth.square().sum())
             count += int(valid.sum())
+            if getattr(model, "scale_head", None) is not None and model.last_log_scale is not None:
+                nll = masked_student_t_nll(preds, model.last_log_scale, targets, masks,
+                                           getattr(model, "_selection_nu", 4.0))
+                model._val_nll_sum = getattr(model, "_val_nll_sum", 0.0) + float(nll) * int(valid.sum())
     if count == 0:
         raise ValueError("Validation loader has no valid target nodes.")
     total = y_sq_sum - (y_sum * y_sum) / count
@@ -313,6 +330,10 @@ def evaluate_val_mae(model: nn.Module, val_loader, device: torch.device) -> floa
             diff = torch.abs(preds[valid] - targets[valid])
             total_abs_err += diff.sum().item()
             total_samples += int(valid.sum().item())
+            if getattr(model, "scale_head", None) is not None and model.last_log_scale is not None:
+                nll = masked_student_t_nll(preds, model.last_log_scale, targets, masks,
+                                           getattr(model, "_selection_nu", 4.0))
+                model._val_nll_sum = getattr(model, "_val_nll_sum", 0.0) + float(nll) * int(valid.sum())
 
     if total_samples == 0:
         raise ValueError("Validation loader has no valid target nodes.")
@@ -331,10 +352,23 @@ def train_model(model: nn.Module, train_loader, val_loader, config: dict, device
         "mse": masked_mse_loss,
         "smooth_l1": masked_smooth_l1_loss,
         "huber": masked_smooth_l1_loss,
+        "student_t": None,
     }
     if loss_name not in loss_functions:
-        raise ValueError("train.loss must be 'mae', 'mse', or 'smooth_l1'.")
+        raise ValueError("train.loss must be 'mae', 'mse', 'smooth_l1', or 'student_t'.")
     loss_function = loss_functions[loss_name]
+    student_nu = float(t_cfg.get("student_t_nu", 4.0))
+    if loss_name == "student_t":
+        if getattr(model, "scale_head", None) is None:
+            raise ValueError("train.loss='student_t' requires a model with a scale head (model.architecture='additive_v5').")
+
+        def loss_function(preds, targets, masks):
+            return masked_student_t_nll(preds, model.last_log_scale, targets, masks, student_nu)
+    selection_metric = str(t_cfg.get("selection_metric", "val_mae"))
+    if selection_metric not in ("val_mae", "val_nll"):
+        raise ValueError("train.selection_metric must be 'val_mae' or 'val_nll'.")
+    if selection_metric == "val_nll" and loss_name != "student_t":
+        raise ValueError("train.selection_metric='val_nll' requires train.loss='student_t'.")
     if loss_name in ("smooth_l1", "huber") and "smooth_l1_beta" in t_cfg:
         primary_beta = float(t_cfg["smooth_l1_beta"])
         if not np.isfinite(primary_beta) or primary_beta <= 0:
@@ -623,13 +657,22 @@ def train_model(model: nn.Module, train_loader, val_loader, config: dict, device
         logger.info("Epoch %03d/%03d validation started after %.1fs of training.",
                     epoch, max_epochs, train_elapsed)
         validation_started_at = time.perf_counter()
+        model._selection_nu = student_nu
+        model._val_nll_sum = 0.0
         if log_val_r2:
             val_metrics = evaluate_val_metrics(model, val_loader, device)
             val_mae = float(val_metrics["mae"])
             val_r2 = val_metrics["r2"]
+            val_count = val_metrics["count"]
         else:
             val_mae = evaluate_val_mae(model, val_loader, device)
             val_r2 = None
+            val_count = None
+        val_nll = None
+        if selection_metric == "val_nll":
+            count = val_count or max(1, sum(int(b[2].bool().sum()) for b in val_loader))
+            val_nll = model._val_nll_sum / count
+        selection_value = val_nll if selection_metric == "val_nll" else val_mae
         validation_elapsed = time.perf_counter() - validation_started_at
         if not np.isfinite(val_mae):
             raise FloatingPointError(f"Non-finite validation MAE at epoch {epoch}.")
@@ -650,6 +693,8 @@ def train_model(model: nn.Module, train_loader, val_loader, config: dict, device
         }
         if log_val_r2:
             history_entry["val_r2"] = val_r2
+        if val_nll is not None:
+            history_entry["val_nll"] = val_nll
         if lr_scheduler_type != "none":
             history_entry["lr"] = current_lr
         aero_coefficients = (model.aero_coefficients()
@@ -668,9 +713,9 @@ def train_model(model: nn.Module, train_loader, val_loader, config: dict, device
                     f" | Val MAE: {val_mae:.4f} s{lr_suffix}")
 
         # Early stopping and checkpointing
-        if val_mae < best_val_mae:
+        if selection_value < best_val_mae:
             checkpoint_updated = True
-            best_val_mae = val_mae
+            best_val_mae = selection_value
             best_epoch = epoch
             patience_counter = 0
             checkpoint = {
@@ -693,6 +738,9 @@ def train_model(model: nn.Module, train_loader, val_loader, config: dict, device
                 checkpoint["val_r2"] = val_r2
             if aero_coefficients:
                 checkpoint["aero_coefficients"] = aero_coefficients
+            if selection_metric != "val_mae":
+                checkpoint["selection_metric"] = selection_metric
+                checkpoint["selection_value"] = selection_value
             if scheduler is not None:
                 checkpoint["scheduler_state_dict"] = scheduler.state_dict()
             best_checkpoint_state = copy.deepcopy(checkpoint)
@@ -703,7 +751,7 @@ def train_model(model: nn.Module, train_loader, val_loader, config: dict, device
             patience_counter += 1
 
         if scheduler is not None and step_scheduler is None:
-            scheduler.step(val_mae)
+            scheduler.step(selection_value)
 
         primary_epoch_loss = primary_loss_sum / max(primary_valid_count, 1)
         primary_unit = "s²" if loss_name == "mse" else "s"

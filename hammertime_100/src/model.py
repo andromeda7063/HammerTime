@@ -152,6 +152,8 @@ class HammerTimeSTGNN(nn.Module):
         own_car_hidden_dim: int = 32,
         aero_head: bool = False,
         self_loop_mode: str = "legacy",
+        architecture: str = "stgnn",
+        interaction_hidden_dim: int = 32,
     ):
         super().__init__()
         if hidden_dim <= 0 or gat_heads <= 0 or hidden_dim % gat_heads != 0:
@@ -223,6 +225,27 @@ class HammerTimeSTGNN(nn.Module):
         if self_loop_mode == "none" and not residual and spatial_encoder == "gat":
             raise ValueError("self_loop_mode='none' requires residual=True for the GAT encoder.")
         self.self_loop_mode = self_loop_mode
+        if architecture not in ("stgnn", "additive_v5"):
+            raise ValueError("architecture must be 'stgnn' or 'additive_v5'.")
+        self.architecture = architecture
+        if architecture == "additive_v5":
+            if edge_feature_schema != "physical_v3" or not mask_inactive_nodes:
+                raise ValueError("additive_v5 requires physical_v3 edges and mask_inactive_nodes=True.")
+            # Interaction context: mean incoming scaled edge attrs except the wake
+            # channel (so the MLP cannot undo the monotone gap decay), plus the
+            # follower's raw speed / target-sector curvature / DRS.
+            context_dim = (edge_dim - 1) + 3
+            self.interaction_mlp = nn.Sequential(nn.Linear(context_dim, interaction_hidden_dim), nn.ReLU(),
+                                                 nn.Linear(interaction_hidden_dim, 1))
+            self.raw_interaction_decay = nn.Parameter(torch.tensor(_inverse_softplus(1.0)))
+            self.scale_head = nn.Linear(hidden_dim, 1)
+            nn.init.zeros_(self.scale_head.weight)
+            nn.init.constant_(self.scale_head.bias, float(torch.log(torch.tensor(0.1))))
+        else:
+            self.interaction_mlp = None
+            self.scale_head = None
+        self.last_log_scale = None
+        self.last_components = None
         head_dim = hidden_dim // gat_heads
 
         # Stage 1: Linear Input Projection
@@ -681,6 +704,84 @@ class HammerTimeSTGNN(nn.Module):
             return prediction, aux
         return prediction
 
+    def _incoming_context(self, snapshot, device, dtype):
+        """Per-node (presence, wake weight, mean incoming edge attrs without wake)."""
+        n = snapshot.x.size(0)
+        active = self._actual_node_mask(snapshot, device)
+        edge_index = getattr(snapshot, "edge_index", None)
+        edge_attr = getattr(snapshot, "edge_attr", None)
+        presence = torch.zeros(n, dtype=dtype, device=device)
+        attrs = torch.zeros((n, self.edge_dim - 1), dtype=dtype, device=device)
+        wake = torch.zeros(n, dtype=dtype, device=device)
+        if edge_index is not None and edge_attr is not None and edge_index.numel():
+            src, dst = edge_index[0].to(device), edge_index[1].to(device)
+            keep = active[src] & active[dst] & (src != dst)
+            if bool(keep.any()):
+                dst, values = dst[keep], edge_attr[keep].to(device=device, dtype=dtype)
+                counts = torch.zeros(n, dtype=dtype, device=device).index_add_(0, dst, torch.ones_like(dst, dtype=dtype))
+                keep_columns = [c for c in range(self.edge_dim) if c != WAKE_WEIGHT_COLUMN]
+                attrs = attrs.index_add_(0, dst, values[:, keep_columns]) / counts.clamp_min(1.0).unsqueeze(-1)
+                presence = (counts > 0).to(dtype)
+                wake = wake.scatter_reduce(0, dst, values[:, WAKE_WEIGHT_COLUMN].clamp(0.0, 1.0),
+                                           reduce="amax", include_self=True)
+        return presence, wake, attrs
+
+    def _forward_additive(self, batch_windows, return_aux: bool = False):
+        """additive_v5: mu = pace(own history) + I(leader at the last frame); Student-t scale head.
+
+        The pace branch never sees other cars. The interaction term is
+        1[leader] * w^k * softplus(MLP(context)), where w = exp(-gap/0.5 s) is
+        the physical_v3 wake weight and the context excludes w. So I is zero
+        without a car ahead and monotone non-increasing in the gap.
+        """
+        device, dtype = self.proj.weight.device, self.proj.weight.dtype
+        batch_size, window = len(batch_windows), len(batch_windows[0])
+        rows, last_masks, contexts, presences, wakes, last_x = [], [], [], [], [], []
+        for snapshots in batch_windows:
+            frames = []
+            for snapshot in snapshots:
+                x = snapshot.x.to(device=device, dtype=dtype)
+                active = self._actual_node_mask(snapshot, device)
+                h = torch.relu(self.proj(x)) * active.unsqueeze(-1)
+                frames.append(torch.where(active.unsqueeze(-1), h, torch.ones_like(h)))
+            rows.append(torch.stack(frames, dim=2))  # [N, H, W]
+            last = snapshots[-1]
+            mask = self._actual_node_mask(last, device)
+            presence, wake, attrs = self._incoming_context(last, device, dtype)
+            raw = self._aero_raw(last, device, dtype)
+            follower = torch.stack([torch.nan_to_num(raw[:, 0]) / 100.0,
+                                    torch.nan_to_num(raw[:, 1]) * 100.0,
+                                    torch.nan_to_num(raw[:, 2]).clamp(0, 1)], dim=-1)
+            contexts.append(torch.cat([attrs, follower], dim=-1))
+            presences.append(presence * mask.to(dtype))
+            wakes.append(wake)
+            last_masks.append(mask)
+            last_x.append(last.x.to(device=device, dtype=dtype))
+        nodes = rows[0].size(0)
+        z = torch.cat(rows, dim=0)  # [B*N, H, W]
+        if self.temporal_mode == "conv":
+            z = torch.relu(self.tconv(F.pad(z, (self.tconv.kernel_size[0] - 1, 0))))
+        else:
+            for block in self.temporal_blocks:
+                z = block(z)
+        z_last = z[:, :, -1]
+        pace = self.head(z_last).squeeze(-1).reshape(batch_size, nodes)
+        if self.own_car_head is not None:
+            pace = pace + self._own_car_correction(torch.stack(last_x), torch.stack(last_masks))
+        context = torch.stack(contexts)  # [B, N, C]
+        decay = F.softplus(self.raw_interaction_decay)
+        weight = torch.stack(wakes).clamp(min=1e-12).pow(decay) * torch.stack(presences)
+        interaction = weight * F.softplus(self.interaction_mlp(context).squeeze(-1))
+        self.last_log_scale = self.scale_head(z_last).squeeze(-1).reshape(batch_size, nodes).clamp(-8.0, 3.0)
+        self.last_components = {"pace": pace.detach(), "interaction": interaction.detach()}
+        prediction = pace + interaction
+        if return_aux:
+            aux = {}
+            if self.future_speed_head is not None:
+                aux["future_speed"] = self.future_speed_head(z_last).reshape(batch_size, nodes, -1)
+            return prediction, aux
+        return prediction
+
     def forward(self, batch_windows, return_aux: bool = False):
         """
         Accepts either:
@@ -689,6 +790,17 @@ class HammerTimeSTGNN(nn.Module):
         """
         if not batch_windows:
             raise ValueError("Model input must contain at least one graph window.")
+        if self.architecture == "additive_v5":
+            single = not isinstance(batch_windows[0], (list, tuple))
+            result = self._forward_additive([batch_windows] if single else batch_windows, return_aux)
+            if single:
+                if return_aux:
+                    prediction, aux = result
+                    self.last_log_scale = self.last_log_scale[0]
+                    return prediction[0], {key: value[0] for key, value in aux.items()}
+                self.last_log_scale = self.last_log_scale[0]
+                return result[0]
+            return result
         if isinstance(batch_windows[0], (list, tuple)):
             return self._forward_batched_windows(batch_windows, return_aux=return_aux)
         return self.forward_window(batch_windows, return_aux=return_aux)
@@ -725,6 +837,8 @@ def create_model(config: dict) -> HammerTimeSTGNN:
         own_car_hidden_dim=m_cfg.get("own_car_hidden_dim", 32),
         aero_head=bool(m_cfg.get("aero_head", False)),
         self_loop_mode=str(m_cfg.get("self_loop_mode", "legacy")),
+        architecture=str(m_cfg.get("architecture", "stgnn")),
+        interaction_hidden_dim=int(m_cfg.get("interaction_hidden_dim", 32)),
     )
 
 
