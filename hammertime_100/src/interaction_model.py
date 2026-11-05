@@ -13,9 +13,16 @@
        L  = y_leader - kappa                            (blocking bound)
        w  = a * exp(-gap / tau)                         (aero wake)
 
-   The likelihood of z has a closed form (a point mass at the bound convolved
-   with measurement noise, plus a truncated-normal convolution). Fitting it
-   separates *blocking loss* E[max(y*, L)] - p from *aero loss* w.
+   With Gaussian noise the likelihood of z has a closed form (a point mass at
+   the bound convolved with measurement noise, plus a truncated-normal
+   convolution). Real sector residuals are heavy-tailed, and under the
+   Gaussian form the potential-pace scale collapsed to ~0 on the authentic
+   season. The default therefore uses the Student-t analogue (same
+   structure, t densities and CDFs, nu = 4), which reduces to the exact
+   Gaussian form as nu -> inf (``nu=None``). Fitting it separates *blocking
+   loss* E[max(y*, L)] - p from *aero loss* w. A fit whose potential-pace
+   scale falls below 5% of the measurement scale is flagged ``degenerate``:
+   the split is then not identified.
 """
 
 from __future__ import annotations
@@ -114,21 +121,28 @@ class CensoredPaceModel:
     """Blocking (censoring at the leader's pace) plus aero wake, by maximum likelihood."""
 
     max_gap: float = 2.0
+    nu: float | None = 4.0
+    scale_floor: float = 1e-4
     params: dict = field(default_factory=dict)
 
-    @staticmethod
-    def _negative_log_likelihood(theta, z, p, y_lead, gap):
+    def _negative_log_likelihood(self, theta, z, p, y_lead, gap):
         kappa, log_a, log_tau, log_s, log_sm = theta
-        a, tau, s, sm = np.exp(log_a), np.exp(log_tau), np.exp(log_s), np.exp(log_sm)
+        a, tau = np.exp(log_a), np.exp(log_tau)
+        s, sm = self.scale_floor + np.exp(log_s), self.scale_floor + np.exp(log_sm)
         lower = y_lead - np.abs(kappa)
         x = z - a * np.exp(-gap / tau)
-        # Point mass at the bound (blocked), convolved with measurement noise.
-        blocked = stats.norm.cdf((lower - p) / s) * stats.norm.pdf(x, loc=lower, scale=sm)
-        # Potential pace realized above the bound, convolved with measurement noise.
         total = np.sqrt(s ** 2 + sm ** 2)
         mu_c = (sm ** 2 * p + s ** 2 * x) / total ** 2
         sigma_c = s * sm / total
-        free = stats.norm.pdf(x, loc=p, scale=total) * stats.norm.cdf((mu_c - lower) / sigma_c)
+        if self.nu is None:
+            pdf, cdf = stats.norm.pdf, stats.norm.cdf
+        else:
+            pdf = lambda value, loc=0.0, scale=1.0: stats.t.pdf(value, self.nu, loc=loc, scale=scale)  # noqa: E731
+            cdf = lambda value: stats.t.cdf(value, self.nu)  # noqa: E731
+        # Point mass at the bound (blocked), convolved with measurement noise.
+        blocked = cdf((lower - p) / s) * pdf(x, loc=lower, scale=sm)
+        # Potential pace realized above the bound, convolved with measurement noise.
+        free = pdf(x, loc=p, scale=total) * cdf((mu_c - lower) / sigma_c)
         return -float(np.sum(np.log(blocked + free + 1e-300)))
 
     def fit(self, z: np.ndarray, p: np.ndarray, y_lead: np.ndarray, gap: np.ndarray) -> "CensoredPaceModel":
@@ -137,10 +151,19 @@ class CensoredPaceModel:
         spread = float(np.std(z - p)) or 0.01
         start = np.array([0.005, np.log(0.005), np.log(0.5), np.log(spread), np.log(spread / 3)])
         result = optimize.minimize(self._negative_log_likelihood, start, args=(z, p, y_lead, gap),
-                                   method="Nelder-Mead", options={"maxiter": 4000, "xatol": 1e-6, "fatol": 1e-6})
+                                   method="Nelder-Mead", options={"maxiter": 6000, "xatol": 1e-7, "fatol": 1e-7})
         kappa, log_a, log_tau, log_s, log_sm = result.x
+        sigma_potential = float(self.scale_floor + np.exp(log_s))
+        sigma_measurement = float(self.scale_floor + np.exp(log_sm))
         self.params = {"kappa": float(abs(kappa)), "wake_a": float(np.exp(log_a)), "wake_tau_s": float(np.exp(log_tau)),
-                       "sigma_potential": float(np.exp(log_s)), "sigma_measurement": float(np.exp(log_sm)),
+                       "sigma_potential": sigma_potential, "sigma_measurement": sigma_measurement,
+                       "noise": "gaussian" if self.nu is None else f"student_t(nu={self.nu:g})",
+                       # A Student-t scale is not a standard deviation: SD = scale * sqrt(nu / (nu - 2)).
+                       "sd_potential": (sigma_potential if self.nu is None or self.nu <= 2
+                                        else sigma_potential * float(np.sqrt(self.nu / (self.nu - 2)))),
+                       "sd_measurement": (sigma_measurement if self.nu is None or self.nu <= 2
+                                          else sigma_measurement * float(np.sqrt(self.nu / (self.nu - 2)))),
+                       "degenerate": bool(sigma_potential < 0.05 * sigma_measurement),
                        "rows": int(ok.sum()), "converged": bool(result.success),
                        "negative_log_likelihood": float(result.fun)}
         return self
@@ -150,7 +173,14 @@ class CensoredPaceModel:
         s = self.params["sigma_potential"]
         lower = y_lead - self.params["kappa"]
         alpha = (lower - p) / s
-        expected_max = lower * stats.norm.cdf(alpha) + p * stats.norm.sf(alpha) + s * stats.norm.pdf(alpha)
+        if self.nu is None:
+            expected_max = lower * stats.norm.cdf(alpha) + p * stats.norm.sf(alpha) + s * stats.norm.pdf(alpha)
+        else:
+            # E[max(y*, L)] for y* = p + s*T_nu: L*F(a) + p*(1-F(a)) + s*E[T; T > a],
+            # with E[T; T > a] = (nu + a^2) / (nu - 1) * f(a) for nu > 1.
+            nu = self.nu
+            tail = (nu + alpha ** 2) / (nu - 1) * stats.t.pdf(alpha, nu)
+            expected_max = lower * stats.t.cdf(alpha, nu) + p * stats.t.sf(alpha, nu) + s * tail
         blocking = np.where(gap < self.max_gap, expected_max - p, 0.0)
         aero = np.where(gap < self.max_gap, self.params["wake_a"] * np.exp(-gap / self.params["wake_tau_s"]), 0.0)
         return {"blocking": blocking, "aero": aero}

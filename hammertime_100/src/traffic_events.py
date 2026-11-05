@@ -92,24 +92,57 @@ def find_events(laps: pd.DataFrame, kind: str = "release", close_gap: float = 1.
     return result
 
 
+# Causes whose timing is plausibly unrelated to the follower's own pace. An
+# overtake ("leader_changed") is self-selected: the follower is often faster.
+EXOGENOUS_CAUSES = ("leader_pitted",)
+
+
+def _bootstrap_mean(events: pd.DataFrame, draws: int, seed: int) -> tuple[float, list[float] | None]:
+    """Mean effect with a race-bootstrap 95% CI (races are the independent units)."""
+    estimate = float(events["traffic_effect"].mean())
+    races = events["RaceId"].unique()
+    if len(races) < 2:
+        return estimate, None
+    rng = np.random.default_rng(seed)
+    by_race = {race: frame["traffic_effect"].to_numpy() for race, frame in events.groupby("RaceId")}
+    means = [np.mean(np.concatenate([by_race[race] for race in rng.choice(races, size=len(races), replace=True)]))
+             for _ in range(draws)]
+    return estimate, [float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975))]
+
+
+def _scaled(estimate, ci, lap_time_sec) -> dict:
+    result = {}
+    if lap_time_sec is not None:
+        result["mean_seconds_per_lap"] = estimate * float(lap_time_sec)
+        result["ci95_seconds_per_lap"] = None if ci is None else [value * float(lap_time_sec) for value in ci]
+    return result
+
+
 def summarize_events(events: pd.DataFrame, lap_time_sec: float | None = None, draws: int = 1000,
                      seed: int = 42) -> dict:
-    """Mean traffic effect (relative per sector; optional seconds per lap) with race-bootstrap CI."""
+    """Pooled and per-cause traffic effects (relative per sector; optional s/lap) with race-bootstrap CIs.
+
+    ``primary_causal`` pools only exogenous causes (``EXOGENOUS_CAUSES``), the
+    estimate to use for gate proposals; the pooled value mixes in self-selected
+    overtakes.
+    """
     if events.empty:
-        return {"events": 0, "mean_relative": None, "ci95_relative": None}
-    rng = np.random.default_rng(seed)
-    races = events["RaceId"].unique()
-    by_race = {race: frame["traffic_effect"].to_numpy() for race, frame in events.groupby("RaceId")}
-    means = []
-    for _ in range(draws):
-        picks = rng.choice(races, size=len(races), replace=True)
-        means.append(np.mean(np.concatenate([by_race[race] for race in picks])))
-    estimate = float(events["traffic_effect"].mean())
-    ci = [float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975))]
-    summary = {"events": int(len(events)), "races": int(len(races)), "mean_relative": estimate,
-               "ci95_relative": ci, "by_cause": events.groupby("cause")["traffic_effect"].agg(["mean", "size"])
-               .rename(columns={"size": "n"}).to_dict(orient="index")}
-    if lap_time_sec is not None:
-        summary["mean_seconds_per_lap"] = estimate * float(lap_time_sec)
-        summary["ci95_seconds_per_lap"] = [value * float(lap_time_sec) for value in ci]
+        return {"events": 0, "mean_relative": None, "ci95_relative": None, "by_cause": {}, "primary_causal": None}
+    estimate, ci = _bootstrap_mean(events, draws, seed)
+    summary = {"events": int(len(events)), "races": int(events["RaceId"].nunique()), "mean_relative": estimate,
+               "ci95_relative": ci, **_scaled(estimate, ci, lap_time_sec), "by_cause": {}}
+    for cause, group in events.groupby("cause"):
+        cause_estimate, cause_ci = _bootstrap_mean(group, draws, seed)
+        summary["by_cause"][str(cause)] = {"n": int(len(group)), "races": int(group["RaceId"].nunique()),
+                                           "mean_relative": cause_estimate, "ci95_relative": cause_ci,
+                                           **_scaled(cause_estimate, cause_ci, lap_time_sec)}
+    exogenous = events[events["cause"].isin(EXOGENOUS_CAUSES)]
+    if exogenous.empty:
+        summary["primary_causal"] = None
+    else:
+        causal_estimate, causal_ci = _bootstrap_mean(exogenous, draws, seed)
+        summary["primary_causal"] = {"causes": list(EXOGENOUS_CAUSES), "n": int(len(exogenous)),
+                                     "races": int(exogenous["RaceId"].nunique()),
+                                     "mean_relative": causal_estimate, "ci95_relative": causal_ci,
+                                     **_scaled(causal_estimate, causal_ci, lap_time_sec)}
     return summary

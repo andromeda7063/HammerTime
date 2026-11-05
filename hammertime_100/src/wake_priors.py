@@ -30,6 +30,50 @@ def circuit_descriptors(table: pd.DataFrame) -> pd.DataFrame:
     return stats
 
 
+TELEMETRY_DESCRIPTORS = ("full_throttle_share", "slow_corner_share", "drs_open_share", "mean_speed_kph")
+
+
+def telemetry_descriptors(aligned: pd.DataFrame, slow_kph: float = 150.0, full_throttle: float = 98.0) -> dict:
+    """Circuit character from car telemetry (knowable before a race from any practice session).
+
+    - full_throttle_share: share of valid frames at >= ``full_throttle`` % throttle (power-limited track)
+    - slow_corner_share: share of frames below ``slow_kph`` (slow corners, where dirty air costs most)
+    - drs_open_share: share of frames with DRS open (DRS zone length)
+    - mean_speed_kph: overall speed level (downforce level proxy)
+    """
+    frame = aligned
+    valid = frame.get("IsValid", pd.Series(True, index=frame.index)).astype("boolean").fillna(False).astype(bool)
+    if "IsPitLap" in frame:
+        valid &= ~frame["IsPitLap"].astype("boolean").fillna(False).astype(bool)
+    frame = frame[valid]
+    speed = pd.to_numeric(frame["Speed"], errors="coerce")
+    throttle = pd.to_numeric(frame.get("Throttle", pd.Series(np.nan, index=frame.index)), errors="coerce")
+    drs = pd.to_numeric(frame.get("DRSActive", pd.Series(0.0, index=frame.index)), errors="coerce").fillna(0.0)
+    return {"full_throttle_share": float((throttle >= full_throttle).mean()),
+            "slow_corner_share": float((speed < slow_kph).mean()),
+            "drs_open_share": float((drs > 0.5).mean()),
+            "mean_speed_kph": float(speed.mean())}
+
+
+def standardized_meta_regression(effects: pd.DataFrame, descriptors: pd.DataFrame, names) -> dict:
+    """Empirical-Bayes fit on z-scored descriptors, with per-descriptor z statistics."""
+    races = [race for race in effects.index if race in descriptors.index]
+    x = descriptors.loc[races, list(names)].to_numpy(dtype=float)
+    mean, std = x.mean(axis=0), x.std(axis=0)
+    std[std == 0] = 1.0
+    fit = empirical_bayes(effects.loc[races, "theta"].to_numpy(), effects.loc[races, "se"].to_numpy(),
+                          (x - mean) / std)
+    beta = np.asarray(fit["beta"])
+    se_beta = np.sqrt(np.clip(np.diag(np.asarray(fit["cov_beta"])), 0, None))
+    fit["coefficients"] = {name: {"beta_per_sd": float(beta[i + 1]), "z": float(beta[i + 1] / se_beta[i + 1])
+                                  if se_beta[i + 1] > 0 else None} for i, name in enumerate(names)}
+    fit["intercept"] = float(beta[0])
+    fit["descriptor_mean"] = dict(zip(names, mean.tolist()))
+    fit["descriptor_sd"] = dict(zip(names, std.tolist()))
+    fit["between_circuit_sd"] = float(np.sqrt(fit["tau2"]))
+    return fit
+
+
 def per_race_effect(table: pd.DataFrame, residual_rel: np.ndarray, close_gap: float = 1.0) -> pd.DataFrame:
     """Difference in mean residual between gap < close_gap and gap >= 3 s, with standard error, per race."""
     frame = pd.DataFrame({"RaceId": table["RaceId"].to_numpy(), "gap": table["EntryGap"].to_numpy(float),

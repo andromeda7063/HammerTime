@@ -74,7 +74,7 @@ class CensoredAndMonotoneTests(unittest.TestCase):
         lead = p + rng.normal(0.006, 0.01, n)
         z = np.maximum(p + rng.normal(0, 0.015, n), lead - 0.004) + 0.012 * np.exp(-gap / 0.6) \
             + rng.normal(0, 0.005, n)
-        model = CensoredPaceModel().fit(z, p, lead, gap)
+        model = CensoredPaceModel(nu=None).fit(z, p, lead, gap)  # Gaussian data -> exact Gaussian likelihood
         self.assertAlmostEqual(model.params["kappa"], 0.004, delta=0.002)
         self.assertAlmostEqual(model.params["wake_a"], 0.012, delta=0.003)
         self.assertAlmostEqual(model.params["sigma_potential"], 0.015, delta=0.002)
@@ -273,6 +273,68 @@ class TrafficStudyRegressionTests(unittest.TestCase):
         adjusted = per_race_effect(table, residual)
         self.assertGreater(abs(float(naive["theta"].iloc[0])), 0.012)  # pace confounding in the naive version
         self.assertLess(abs(float(adjusted["theta"].iloc[0])), 0.003)
+
+
+
+class StudyFollowUpTests(unittest.TestCase):
+    def test_per_cause_cis_and_primary_causal(self):
+        rng = np.random.default_rng(11)
+        events = pd.DataFrame({"RaceId": np.repeat([f"R{i}" for i in range(6)], 10),
+                               "cause": np.tile(["leader_pitted"] * 4 + ["leader_changed"] * 6, 6),
+                               "traffic_effect": 0.0})
+        events.loc[events["cause"] == "leader_pitted", "traffic_effect"] = rng.normal(0.004, 0.001, 24)
+        events.loc[events["cause"] == "leader_changed", "traffic_effect"] = rng.normal(-0.001, 0.001, 36)
+        summary = summarize_events(events, lap_time_sec=80.0, draws=200)
+        causal = summary["primary_causal"]
+        self.assertEqual(causal["n"], 24)
+        low, high = causal["ci95_relative"]
+        self.assertLess(low, 0.004)
+        self.assertGreater(high, 0.004)
+        self.assertGreater(low, 0.0)
+        self.assertAlmostEqual(causal["mean_seconds_per_lap"], 80 * causal["mean_relative"])
+        self.assertIn("ci95_relative", summary["by_cause"]["leader_changed"])
+
+    def test_student_t_censored_model_handles_heavy_tails(self):
+        rng = np.random.default_rng(1)
+        n = 12000
+        p = rng.normal(0, 0.01, n)
+        gap = rng.uniform(0.2, 2.0, n)
+        lead = p + rng.normal(0.006, 0.01, n)
+        z = (np.maximum(p + 0.015 * rng.standard_t(4, n), lead - 0.004) + 0.012 * np.exp(-gap / 0.6)
+             + 0.005 * rng.standard_t(4, n))
+        params = CensoredPaceModel().fit(z, p, lead, gap).params
+        self.assertEqual(params["noise"], "student_t(nu=4)")
+        self.assertFalse(params["degenerate"])
+        self.assertAlmostEqual(params["sigma_potential"], 0.015, delta=0.003)
+        self.assertAlmostEqual(params["wake_a"], 0.012, delta=0.003)
+        gaussian = CensoredPaceModel(nu=None).fit(z, p, lead, gap).params
+        self.assertGreater(abs(gaussian["sigma_potential"] - 0.015), abs(params["sigma_potential"] - 0.015))
+
+    def test_student_t_expected_max_matches_monte_carlo(self):
+        model = CensoredPaceModel()
+        model.params = {"sigma_potential": 0.02, "kappa": 0.0, "wake_a": 0.0, "wake_tau_s": 0.5}
+        p, lead = np.array([0.0]), np.array([0.01])
+        draws = 0.02 * np.random.default_rng(3).standard_t(4, 400000)
+        expected = float(np.mean(np.maximum(draws, 0.01)))
+        self.assertAlmostEqual(float(model.decompose(p, lead, np.array([0.5]))["blocking"][0]), expected, places=4)
+
+    def test_telemetry_descriptors_and_meta_regression(self):
+        from wake_priors import standardized_meta_regression, telemetry_descriptors
+        aligned = pd.DataFrame({"Speed": [100.0, 200.0, 300.0, 320.0], "Throttle": [20.0, 99.0, 100.0, 100.0],
+                                "DRSActive": [0.0, 0.0, 1.0, 1.0], "IsValid": True, "IsPitLap": False})
+        values = telemetry_descriptors(aligned)
+        self.assertAlmostEqual(values["full_throttle_share"], 0.75)
+        self.assertAlmostEqual(values["slow_corner_share"], 0.25)
+        self.assertAlmostEqual(values["drs_open_share"], 0.5)
+        rng = np.random.default_rng(12)
+        races = [f"R{i}" for i in range(40)]
+        descriptors = pd.DataFrame({"slow_corner_share": rng.uniform(0.1, 0.5, 40),
+                                    "drs_open_share": rng.uniform(0.05, 0.2, 40)}, index=races)
+        theta = 0.005 + 0.04 * descriptors["slow_corner_share"] + rng.normal(0, 0.002, 40)
+        effects = pd.DataFrame({"theta": theta, "se": 0.001}, index=races)
+        fit = standardized_meta_regression(effects, descriptors, ["slow_corner_share", "drs_open_share"])
+        self.assertGreater(fit["coefficients"]["slow_corner_share"]["z"], 5)
+        self.assertLess(abs(fit["coefficients"]["drs_open_share"]["z"]), 3)
 
 
 if __name__ == "__main__":

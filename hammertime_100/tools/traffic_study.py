@@ -36,7 +36,8 @@ from interaction_model import (CensoredPaceModel, MonotoneTrafficModel, gap_chai
                                leader_relative_time)
 from pace_model import PaceModel, bootstrap_traffic_curve, build_sector_table  # noqa: E402
 from traffic_events import find_events, lap_states, summarize_events  # noqa: E402
-from wake_priors import circuit_descriptors, empirical_bayes, per_race_effect  # noqa: E402
+from wake_priors import (TELEMETRY_DESCRIPTORS, circuit_descriptors, empirical_bayes,  # noqa: E402
+                         per_race_effect, standardized_meta_regression, telemetry_descriptors)
 
 
 def _json(value):
@@ -59,7 +60,7 @@ def pit_lap_set(raw_laps: pd.DataFrame, race_id: str) -> set:
 
 
 def study(tables: dict[str, pd.DataFrame], race_order: list[str], bootstrap: int = 20,
-          pit_laps: set | None = None) -> dict:
+          pit_laps: set | None = None, descriptors: pd.DataFrame | None = None) -> dict:
     """All estimates from per-race sector tables (pace_model.build_sector_table schema + Leader)."""
     groups = _partition_races([{"race_id": race} for race in race_order], 0.70, 0.15)
     train_races = [item["race_id"] for item in groups[0]]
@@ -104,19 +105,30 @@ def study(tables: dict[str, pd.DataFrame], race_order: list[str], bootstrap: int
     expected_all = pace.expected_clean(table, "in_session")
     pace_residual = (table["Duration"].to_numpy(dtype=float) - expected_all) / ref
     effects = per_race_effect(table, pace_residual)
-    descriptors = circuit_descriptors(table).loc[effects.index]
-    if len(effects) >= 4 and np.isfinite(descriptors[["sector_time_mean", "sector_time_cv"]].to_numpy()).all():
-        eb = empirical_bayes(effects["theta"].to_numpy(), effects["se"].to_numpy(),
-                             descriptors[["sector_time_mean", "sector_time_cv"]].to_numpy())
-        result["wake_priors"] = {"per_race": effects.to_dict(orient="index"), "tau2": eb["tau2"],
-                                 "beta": eb["beta"], "descriptors": ["intercept", "sector_time_mean",
-                                                                     "sector_time_cv"]}
+    if descriptors is not None and set(TELEMETRY_DESCRIPTORS).issubset(descriptors.columns):
+        names = list(TELEMETRY_DESCRIPTORS)
+    else:  # fallback when telemetry descriptors are not supplied
+        descriptors = circuit_descriptors(table)
+        names = ["sector_time_mean", "sector_time_cv"]
+    usable = descriptors.reindex(effects.index)[names]
+    if len(effects) >= len(names) + 3 and np.isfinite(usable.to_numpy()).all():
+        fit = standardized_meta_regression(effects, descriptors, names)
+        result["wake_priors"] = {"per_race": effects.to_dict(orient="index"),
+                                 "descriptors": descriptors.reindex(effects.index)[names].to_dict(orient="index"),
+                                 "tau2": fit["tau2"], "between_circuit_sd": fit["between_circuit_sd"],
+                                 "intercept": fit["intercept"], "coefficients": fit["coefficients"],
+                                 "note": "beta_per_sd: change in the close-vs-clean effect per 1 SD of the descriptor."}
     clean = table["EntryGap"] >= 3.0
     result["gate_proposals"] = {
         "note": "Data-derived proposals for review only; configured gates are unchanged.",
         "clean_air_mean_pace_residual_sec": float(np.nanmean((table["Duration"] - pace.expected_clean(table))[clean])),
         "release_traffic_loss_seconds_per_lap": result["release_events"].get("mean_seconds_per_lap"),
         "release_traffic_loss_ci95_seconds_per_lap": result["release_events"].get("ci95_seconds_per_lap"),
+        # Primary proposal: exogenous releases only (the car ahead pitted).
+        "causal_release_loss_seconds_per_lap": (result["release_events"].get("primary_causal") or {})
+        .get("mean_seconds_per_lap"),
+        "causal_release_loss_ci95_seconds_per_lap": (result["release_events"].get("primary_causal") or {})
+        .get("ci95_seconds_per_lap"),
     }
     return result
 
@@ -130,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     from cohort_v4 import _read_source, raw_laps_path
     specs, _records, aligned_paths, label_tables, _hash = _read_source(args.normalized_source.expanduser().resolve())
-    tables, order, pits = {}, [], set()
+    tables, order, pits, descriptor_rows = {}, [], set(), {}
     for spec, path, labels in zip(specs, aligned_paths, label_tables):
         race_id = str(spec["race_id"])
         aligned = pd.read_parquet(path)
@@ -138,12 +150,14 @@ def main(argv: list[str] | None = None) -> int:
         raw = pd.read_parquet(raw_laps_path(args.raw_sessions_dir, race_id))
         tables[race_id] = build_sector_table(labels.reset_index(drop=True), raw, chain)
         pits |= pit_lap_set(raw, race_id)
+        descriptor_rows[race_id] = telemetry_descriptors(aligned)
         order.append(race_id)
         print(f"[traffic_study] {race_id}: {len(tables[race_id])} sectors", file=sys.stderr)
         del aligned, chain
     report = {"artifact_type": "hammertime-traffic-study",
               "note": "Read-only estimates on authentic data; not a held-out model score.",
-              **study(tables, order, bootstrap=args.bootstrap, pit_laps=pits)}
+              **study(tables, order, bootstrap=args.bootstrap, pit_laps=pits,
+                      descriptors=pd.DataFrame.from_dict(descriptor_rows, orient="index"))}
     text = json.dumps(_json(report), indent=2, allow_nan=False)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
