@@ -137,9 +137,14 @@ def official_settings(config: dict) -> dict:
 
 def target_definition(config: dict) -> str:
     definition = str((config.get("target") or {}).get("definition", "mini_sector_v1"))
-    if definition not in ("mini_sector_v1", ESTIMAND):
-        raise ValueError("target.definition must be 'mini_sector_v1' or 'official_sector_v1'.")
+    if definition not in TARGET_DEFINITIONS:
+        raise ValueError(f"target.definition must be one of {TARGET_DEFINITIONS}.")
     return definition
+
+
+TARGET_DEFINITIONS = ("mini_sector_v1", "official_sector_v1", "pace_residual_v1", "speed_deficit_v1")
+# Estimands whose labels need raw_laps.parquet (lap metadata / timing loops).
+RAW_LAPS_DEFINITIONS = ("official_sector_v1", "pace_residual_v1")
 
 
 def build_official_sector_targets(aligned: pd.DataFrame, raw_laps: pd.DataFrame,

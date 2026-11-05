@@ -61,7 +61,8 @@ COHORT_FORMAT = "hammertime-compact-cohort-v4"
 COHORT_SCHEMA_VERSION = 1
 SRC_DIR = Path(__file__).resolve().parent
 CODE_FILES = ("cohort_v4.py", "context_features.py", "graph.py", "physical_graph.py",
-              "dataset.py", "target.py", "preprocess.py", "review_flags.py", "target_official.py")
+              "dataset.py", "target.py", "preprocess.py", "review_flags.py", "target_official.py",
+              "pace_model.py", "interaction_model.py", "speed_deficit.py")
 FRAME_ARRAYS = ("frames_x", "frames_mask", "frames_time", "frames_coverage", "frames_sc",
                 "edge_offsets", "edge_index", "edge_attr")
 WINDOW_ARRAYS = ("win_start", "win_target", "win_mask", "win_gap", "win_lap", "win_sector",
@@ -388,9 +389,10 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
     if flags["exclude_lap1_and_yellow_targets"] and raw_sessions_dir is None:
         raise ValueError("review_flags.exclude_lap1_and_yellow_targets needs --raw-sessions-dir (TrackStatus).")
     from target_official import ESTIMAND as OFFICIAL_ESTIMAND, build_official_sector_targets, target_definition
+    from target_official import RAW_LAPS_DEFINITIONS
     definition = target_definition(config)
-    if definition == OFFICIAL_ESTIMAND and raw_sessions_dir is None:
-        raise ValueError("target.definition='official_sector_v1' needs --raw-sessions-dir (raw_laps.parquet).")
+    if definition in RAW_LAPS_DEFINITIONS and raw_sessions_dir is None:
+        raise ValueError(f"target.definition={definition!r} needs --raw-sessions-dir (raw_laps.parquet).")
     headroom = float(config.get("cohort", {}).get("memory_headroom_fraction", 0.25)
                      if headroom_fraction is None else headroom_fraction)
     output_dir = Path(output_dir).expanduser().resolve()
@@ -413,6 +415,9 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
         sessions_by_race[str(spec["race_id"])] = {"circuit_id": str(spec["circuit_id"]),
                                                   "lap_length_m": float(spec["lap_length_m"])}
 
+    pace_state = None
+    if definition == "pace_residual_v1":
+        pace_state = _fit_pace_for_cohort(specs, aligned_paths, label_tables, config, raw_sessions_dir)
     lock = acquire_build_lock(output_dir)
     if output_dir.exists():
         lock.unlink(missing_ok=True)
@@ -439,6 +444,17 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
                 # Replace the cached mini-sector labels with timing-loop sector labels.
                 labels, target_report = build_official_sector_targets(
                     aligned, pd.read_parquet(raw_laps_path(raw_sessions_dir, race_id)), race_config)
+            elif definition == "pace_residual_v1":
+                from pace_model import pace_residual_labels
+                table = pace_state["tables"][race_id]
+                expected = pace_state["model"].expected_clean(table, pace_state["reference"])
+                labels = pace_residual_labels(labels.reset_index(drop=True), table, expected)
+                target_report = {"estimand": definition, "reference": pace_state["reference"],
+                                 "labels": int(len(labels))}
+            elif definition == "speed_deficit_v1":
+                from speed_deficit import speed_deficit_labels
+                labels, target_report = speed_deficit_labels(
+                    aligned, race_id, dt=1.0 / float(config["preprocess"]["sample_hz"]))
             contextual = prepare_context_features(aligned, {race_id: sessions_by_race[race_id]},
                                                   sample_hz=float(config["preprocess"]["sample_hz"]),
                                                   mini_sectors=int(config["track"]["mini_sectors"]),
@@ -483,7 +499,13 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
             if path.is_file():
                 rel = path.relative_to(staging).as_posix()
                 file_hashes[rel] = {"sha256": _sha256_file(path), "bytes": path.stat().st_size}
+        if pace_state is not None and split["train"] != pace_state["train_races"]:
+            raise ValueError("Pace model training races differ from the cohort split; refusing a leaky build.")
         manifest = {
+            "pace_model": (None if pace_state is None else {
+                "train_races": pace_state["train_races"], "reference": pace_state["reference"],
+                "traffic_curve": pace_state["model"].traffic_curve(),
+                "tyre_slope": pace_state["model"].tyre_slope, "fuel_slope": pace_state["model"].fuel_slope}),
             "artifact_type": COHORT_FORMAT, "schema_version": COHORT_SCHEMA_VERSION,
             "created_unix": time.time(), "git_head": _git_head(),
             "platform": platform.platform(), "python": platform.python_version(),
@@ -513,6 +535,31 @@ def build_compact_cohort_from_tables(specs: list[dict], records: list[dict], ali
         raise
     finally:
         lock.unlink(missing_ok=True)
+
+
+def _fit_pace_for_cohort(specs, aligned_paths, label_tables, config, raw_sessions_dir) -> dict:
+    """First pass for pace_residual_v1: sector tables for every race, pace model on training races only."""
+    from interaction_model import gap_chain
+    from pace_model import PaceModel, build_sector_table
+    tables = {}
+    for spec, path, labels in zip(specs, aligned_paths, label_tables):
+        race_id = str(spec["race_id"])
+        aligned = pd.read_parquet(path)
+        chain = gap_chain(aligned, float(spec["lap_length_m"]))
+        raw = pd.read_parquet(raw_laps_path(raw_sessions_dir, race_id))
+        tables[race_id] = build_sector_table(labels.reset_index(drop=True), raw, chain)
+        del aligned, chain
+        gc.collect()
+    stubs = [{"race_id": str(spec["race_id"])} for spec in specs]
+    groups = _partition_races(stubs, float(config["data"]["train_ratio"]), float(config["data"]["val_ratio"]))
+    if groups is None:
+        raise ValueError("pace_residual_v1 needs at least three races.")
+    train_races = [item["race_id"] for item in groups[0]]
+    model = PaceModel().fit(pd.concat([tables[race] for race in train_races], ignore_index=True))
+    reference = str((config.get("target", {}).get("pace") or {}).get("reference", "in_session"))
+    logger.info("pace_residual_v1: pace model fitted on %d training races; traffic curve %s",
+                len(train_races), np.round(model.traffic, 4).tolist())
+    return {"tables": tables, "model": model, "train_races": train_races, "reference": reference}
 
 
 def _split_races(races_meta: list[dict], config: dict) -> dict:

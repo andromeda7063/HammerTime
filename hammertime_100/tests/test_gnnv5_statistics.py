@@ -1,0 +1,199 @@
+"""Contracts for the GNNv5 statistical redesign (synthetic fixtures only; not race data)."""
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy import integrate, stats
+
+ROOT = Path(__file__).resolve().parents[1]
+for path in (ROOT / "src", ROOT / "tools"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+import evaluation_protocol as ep  # noqa: E402
+from following_regimes import FollowingRegimes  # noqa: E402
+from interaction_model import CensoredPaceModel, MonotoneTrafficModel, gap_chain  # noqa: E402
+from pace_model import PaceModel, pace_residual_labels  # noqa: E402
+from simulate_recovery import recovery_report, simulate_season  # noqa: E402
+from speed_deficit import frame_time_loss, speed_deficit_labels  # noqa: E402
+from traffic_events import find_events, lap_states, summarize_events  # noqa: E402
+from wake_priors import empirical_bayes, predict_prior  # noqa: E402
+
+
+class PaceAndRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.table, cls.truth = simulate_season(races=4, drivers=12, laps=40, seed=3)
+        cls.report = recovery_report(cls.table, cls.truth)
+
+    def test_pace_model_recovers_injected_traffic_and_trends(self):
+        np.testing.assert_allclose(self.report["pace_traffic_bins"], self.report["true_traffic_bins"], atol=0.004)
+        self.assertAlmostEqual(self.report["fuel_slope"], -0.02, delta=0.004)
+        for slope in self.report["tyre_slope"].values():
+            self.assertAlmostEqual(slope, 0.0008, delta=0.0002)
+
+    def test_event_study_recovers_release_effect(self):
+        estimate = self.report["release_event_effect"]
+        low, high = estimate["ci95_relative"]
+        truth = self.report["release_true_effect"]
+        self.assertLess(abs(estimate["mean_relative"] - truth), 0.006)
+        self.assertGreater(estimate["events"], 10)
+        self.assertLess(low, high)
+
+    def test_expected_clean_has_no_traffic_and_causal_uses_past(self):
+        model = PaceModel().fit(self.table)
+        clean = self.table["EntryGap"] >= 3
+        expected = model.expected_clean(self.table, "in_session")
+        residual = self.table["Duration"] - expected
+        self.assertLess(abs(float(residual[clean].mean())), 0.005)
+        causal = model.expected_clean(self.table, "causal")
+        self.assertTrue(np.isnan(causal[self.table["LapNumber"].to_numpy() < 2]).all())
+        later = self.table.copy()
+        later.loc[later["LapNumber"] >= 30, "Duration"] *= 1.5
+        np.testing.assert_allclose(model.expected_clean(later, "causal")[self.table["LapNumber"] < 27],
+                                   causal[self.table["LapNumber"] < 27], equal_nan=True)
+
+    def test_pace_residual_labels_schema(self):
+        model = PaceModel().fit(self.table)
+        labels = self.table.assign(SectorExitTimeSec=0.0, AvgGap=self.table["EntryGap"], Team=None,
+                                   Baseline=0.0, DeltaT_Sector=0.0)
+        result = pace_residual_labels(labels, self.table, model.expected_clean(self.table))
+        self.assertTrue((result["Estimand"] == "pace_residual_v1").all())
+        self.assertFalse(result["DeltaT_Sector"].isna().any())
+
+
+class CensoredAndMonotoneTests(unittest.TestCase):
+    def test_censored_model_recovers_parameters(self):
+        rng = np.random.default_rng(1)
+        n = 8000
+        p = rng.normal(0, 0.01, n)
+        gap = rng.uniform(0.2, 2.0, n)
+        lead = p + rng.normal(0.006, 0.01, n)
+        z = np.maximum(p + rng.normal(0, 0.015, n), lead - 0.004) + 0.012 * np.exp(-gap / 0.6) \
+            + rng.normal(0, 0.005, n)
+        model = CensoredPaceModel().fit(z, p, lead, gap)
+        self.assertAlmostEqual(model.params["kappa"], 0.004, delta=0.002)
+        self.assertAlmostEqual(model.params["wake_a"], 0.012, delta=0.003)
+        self.assertAlmostEqual(model.params["sigma_potential"], 0.015, delta=0.002)
+        parts = model.decompose(p, lead, gap)
+        self.assertTrue((parts["blocking"] >= -1e-12).all() and (parts["aero"] >= 0).all())
+
+    def test_monotone_model_is_non_increasing_in_gap(self):
+        rng = np.random.default_rng(2)
+        n = 6000
+        table = pd.DataFrame({"EntryGap": rng.uniform(0.1, 5, n), "Gap2": rng.uniform(1, 6, n),
+                              "ClosingSpeed": rng.normal(0, 2, n), "DRSActive": rng.integers(0, 2, n),
+                              "SectorRefSpeed": rng.uniform(2, 6, n), "MiniSector": rng.integers(0, 20, n)})
+        residual = 0.03 * np.exp(-table["EntryGap"] / 0.7) + rng.normal(0, 0.02, n)
+        model = MonotoneTrafficModel(max_iter=100).fit(table, residual.to_numpy())
+        curve = model.curve(table)["relative_effect"]
+        self.assertTrue(all(a >= b - 1e-9 for a, b in zip(curve, curve[1:])))
+        self.assertGreater(curve[0], curve[-1])
+
+    def test_gap_chain_is_circular(self):
+        aligned = pd.DataFrame({"TimeSec": [0.0] * 3, "Driver": ["A", "B", "C"], "Distance": [10.0, 50.0, 990.0],
+                                "Speed": [180.0] * 3, "IsValid": True, "IsPitLap": False})
+        chain = gap_chain(aligned, 1000.0).set_index("Driver")
+        self.assertEqual(chain.loc["A", "Leader"], "B")
+        self.assertEqual(chain.loc["C", "Leader"], "A")
+        self.assertAlmostEqual(chain.loc["C", "gap"], 20.0 / 50.0)
+        self.assertAlmostEqual(chain.loc["C", "Gap2"], 60.0 / 50.0)
+
+
+class EvaluationProtocolTests(unittest.TestCase):
+    def test_folds_never_share_a_race(self):
+        races = [f"R{i}" for i in range(22)]
+        folds = ep.race_folds(races, 7)
+        held = [race for _, test in folds for race in test]
+        self.assertEqual(sorted(held), sorted(races))
+        for train, test in folds:
+            self.assertFalse(set(train) & set(test))
+
+    def test_scores_match_closed_forms(self):
+        y, mu, s = np.array([0.3]), np.array([0.1]), np.array([0.2])
+        numeric = integrate.quad(lambda x: (stats.norm.cdf(x, 0.1, 0.2) - (x >= 0.3)) ** 2, -5, 5, points=[0.3])[0]
+        self.assertAlmostEqual(ep.crps_gaussian(y, mu, s), numeric, places=5)
+        numeric_t = integrate.quad(lambda x: (stats.t.cdf(x, 4, 0.1, 0.2) - (x >= 0.3)) ** 2, -60, 60,
+                                   points=[0.3], limit=200)[0]
+        self.assertAlmostEqual(ep.crps_student_t(y, mu, s, 4.0), numeric_t, places=4)
+        self.assertAlmostEqual(ep.student_t_nll(y, mu, s, 4.0), -stats.t.logpdf(0.3, 4, 0.1, 0.2))
+
+    def test_bootstrap_is_seeded_and_conformal_covers(self):
+        rng = np.random.default_rng(0)
+        records = pd.DataFrame({"RaceId": np.repeat([f"R{i}" for i in range(8)], 400),
+                                "Driver": np.tile(np.repeat(["A", "B"], 200), 8),
+                                "LapNumber": np.tile(np.arange(200) // 20, 16),
+                                "y_true": rng.normal(0, 0.1, 3200)})
+        records["y_pred"] = records["y_true"] + rng.normal(0, 0.05, 3200)
+        records["gap_sec"] = rng.uniform(0, 5, 3200)
+        metric = lambda frame: float(np.mean(np.abs(frame["y_true"] - frame["y_pred"])))  # noqa: E731
+        self.assertEqual(ep.race_bootstrap(records, metric, 50, seed=1), ep.race_bootstrap(records, metric, 50, seed=1))
+        coverages = []
+        for seed in range(30):  # coverage is a guarantee in expectation, so average over draws
+            noisy = records.assign(y_pred=records["y_true"] + np.random.default_rng(seed).normal(0, 0.05, 3200))
+            coverages.append(ep.race_grouped_conformal(noisy, ["R0", "R1", "R2", "R3"], 0.1, "lap")["test_coverage"])
+        self.assertAlmostEqual(float(np.mean(coverages)), 0.9, delta=0.03)
+        report = ep.evaluation_report(records, records["y_true"].to_numpy(), ["R0", "R1", "R2", "R3"], draws=30)
+        self.assertIn("noise_ceiling_r2", report)
+        self.assertIn("lap_level", report)
+
+
+class NovelComponentTests(unittest.TestCase):
+    def test_regime_mixture_recovers_components(self):
+        rng = np.random.default_rng(4)
+        gap = rng.uniform(0.1, 2.0, 20000)
+        constrained = rng.random(20000) < 1 / (1 + np.exp(3 * (gap - 0.8)))
+        residual = np.where(constrained, rng.normal(0.05, 0.02, 20000), rng.normal(0.0, 0.01, 20000))
+        params = FollowingRegimes().fit(residual, gap).params
+        self.assertAlmostEqual(params["mu_constrained"], 0.05, delta=0.005)
+        self.assertAlmostEqual(params["mu_managing"], 0.0, delta=0.003)
+        self.assertLess(params["logit_gap_slope"], 0)
+
+    def test_empirical_bayes_recovers_slope_and_predicts_prior(self):
+        rng = np.random.default_rng(5)
+        x = rng.uniform(0, 1, 60)
+        se = np.full(60, 0.005)
+        theta = 0.01 + 0.03 * x + rng.normal(0, 0.004, 60) + rng.normal(0, 0.005, 60)
+        fit = empirical_bayes(theta, se, x)
+        self.assertAlmostEqual(fit["beta"][1], 0.03, delta=0.01)
+        self.assertGreater(fit["tau2"], 0)
+        mean, variance = predict_prior(fit, np.array([0.5]))
+        self.assertAlmostEqual(float(mean[0]), 0.025, delta=0.006)
+        self.assertGreater(float(variance[0]), fit["tau2"])
+
+    def test_kinematic_integration_constant_deficit(self):
+        rows = []
+        for lap in range(1, 9):
+            for step in range(40):
+                speed = 200.0 if lap < 8 else 180.0  # 10% slower on the last lap
+                rows.append({"TimeSec": lap * 100 + step * 0.25, "Driver": "1", "LapNumber": lap,
+                             "Distance": step * 25.0, "Speed": speed, "MiniSector": step // 2,
+                             "IsValid": True, "IsPitLap": False, "IsSafetyCar": False, "DeltaT": 99.0})
+        frames = frame_time_loss(pd.DataFrame(rows))
+        last = frames[frames["LapNumber"] == 8]
+        np.testing.assert_allclose(last["frame_loss"], 0.25 * 0.1, rtol=1e-6)
+        labels, report = speed_deficit_labels(pd.DataFrame(rows), "R")
+        lap8 = labels[labels["LapNumber"] == 8]
+        np.testing.assert_allclose(lap8["DeltaT_Sector"], 2 * 0.25 * 0.1, rtol=1e-6)
+        self.assertTrue((labels[labels["LapNumber"].between(3, 7)]["DeltaT_Sector"].abs() < 1e-9).all())
+
+    def test_event_detector_finds_injected_release(self):
+        rows = []
+        for lap in range(1, 12):
+            gap = 0.5 if lap <= 5 else 4.0
+            for s in range(20):
+                rows.append({"RaceId": "R", "Driver": "A", "LapNumber": lap, "EntryGap": gap, "Excluded": False,
+                             "Leader": "B", "Stint": 1.0})
+        table = pd.DataFrame(rows)
+        pace = np.where(table["LapNumber"] <= 5, 0.02, 0.0)
+        events = find_events(lap_states(table, pace), "release")
+        self.assertEqual(events["LapNumber"].tolist(), [6])
+        self.assertAlmostEqual(float(events["traffic_effect"].iloc[0]), 0.02)
+        self.assertEqual(summarize_events(events, draws=20)["events"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

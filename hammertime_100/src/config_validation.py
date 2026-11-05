@@ -222,8 +222,19 @@ def validate_config(config: dict) -> None:
         if not isinstance(config["model"]["residual"], bool):
             raise ValueError("model.residual must be a boolean.")
     definition = config.get("target", {}).get("definition", "mini_sector_v1")
-    if definition not in ("mini_sector_v1", "official_sector_v1"):
-        raise ValueError("target.definition must be 'mini_sector_v1' or 'official_sector_v1'.")
+    if definition not in ("mini_sector_v1", "official_sector_v1", "pace_residual_v1", "speed_deficit_v1"):
+        raise ValueError("target.definition must be 'mini_sector_v1', 'official_sector_v1', "
+                         "'pace_residual_v1', or 'speed_deficit_v1'.")
+    if definition in ("pace_residual_v1", "speed_deficit_v1"):
+        if graph_cfg.get("node_feature_schema") not in ("circuit_context_v3", "circuit_context_v4"):
+            raise ValueError(f"target.definition={definition!r} is supported by the cohort_v4 path only.")
+        pace_cfg = config.get("target", {}).get("pace", {}) or {}
+        if pace_cfg.get("reference", "in_session") not in ("in_session", "causal"):
+            raise ValueError("target.pace.reference must be 'in_session' or 'causal'.")
+        flags = config.get("review_flags") or {}
+        if any(flags.get(name) for name in ("rescale_lap_distance", "detrend_clean_air_reference",
+                                            "exclude_lap1_and_yellow_targets")):
+            raise ValueError("Mini-sector review flags cannot be combined with this target.definition.")
     if definition == "official_sector_v1":
         official = config.get("target", {}).get("official", {})
         if not isinstance(official, dict):

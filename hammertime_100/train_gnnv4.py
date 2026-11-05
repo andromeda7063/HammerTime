@@ -257,9 +257,10 @@ def main(argv: list[str] | None = None) -> int:
     config = apply_cli_overrides(config, args)
     validate_config(config)
     from target_official import ESTIMAND as OFFICIAL_ESTIMAND, target_definition
-    official = target_definition(config) == OFFICIAL_ESTIMAND
+    from target_official import RAW_LAPS_DEFINITIONS
+    official = target_definition(config) in RAW_LAPS_DEFINITIONS
     if official and args.raw_sessions_dir is None:
-        print("target.definition='official_sector_v1' requires --raw-sessions-dir (raw_laps.parquet).",
+        print(f"target.definition={target_definition(config)!r} requires --raw-sessions-dir (raw_laps.parquet).",
               file=sys.stderr)
         return 2
     random.seed(args.seed)
