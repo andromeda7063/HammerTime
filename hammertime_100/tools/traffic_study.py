@@ -51,7 +51,15 @@ def _json(value):
     return value
 
 
-def study(tables: dict[str, pd.DataFrame], race_order: list[str], bootstrap: int = 20) -> dict:
+def pit_lap_set(raw_laps: pd.DataFrame, race_id: str) -> set:
+    """(RaceId, DriverNumber, LapNumber) for pit in/out laps from raw FastF1 laps."""
+    pit = raw_laps["PitInTime"].notna() | raw_laps["PitOutTime"].notna()
+    rows = raw_laps.loc[pit, ["DriverNumber", "LapNumber"]].dropna()
+    return {(race_id, str(driver), int(lap)) for driver, lap in rows.itertuples(index=False)}
+
+
+def study(tables: dict[str, pd.DataFrame], race_order: list[str], bootstrap: int = 20,
+          pit_laps: set | None = None) -> dict:
     """All estimates from per-race sector tables (pace_model.build_sector_table schema + Leader)."""
     groups = _partition_races([{"race_id": race} for race in race_order], 0.70, 0.15)
     train_races = [item["race_id"] for item in groups[0]]
@@ -68,8 +76,11 @@ def study(tables: dict[str, pd.DataFrame], race_order: list[str], bootstrap: int
     adjusted = relative - pace._global_part(table.assign(EntryGap=99.0))
     lap_time = typical * table["MiniSector"].nunique()
     laps = lap_states(table, adjusted)
-    result["release_events"] = summarize_events(find_events(laps, "release"), lap_time_sec=lap_time)
-    result["catch_events"] = summarize_events(find_events(laps, "catch"), lap_time_sec=lap_time)
+    result["release_events"] = summarize_events(find_events(laps, "release", pit_laps=pit_laps),
+                                                lap_time_sec=lap_time)
+    result["catch_events"] = summarize_events(find_events(laps, "catch", pit_laps=pit_laps),
+                                              lap_time_sec=lap_time)
+    result["leader_coverage"] = float(table["Leader"].notna().mean()) if "Leader" in table else 0.0
     expected = pace.expected_clean(train, "in_session")
     train_ref = train.groupby(["RaceId", "MiniSector"])["Duration"].transform("median").to_numpy(dtype=float)
     train_rel = train["Duration"].to_numpy(dtype=float) / train_ref - 1.0
@@ -88,9 +99,13 @@ def study(tables: dict[str, pd.DataFrame], race_order: list[str], bootstrap: int
     clean_level = float(np.nanmedian(residual[~near])) if (~near).any() else 0.0
     regimes = FollowingRegimes().fit(residual[near] - clean_level, train["EntryGap"].to_numpy(float)[near])
     result["regimes"] = regimes.params
-    effects = per_race_effect(table, adjusted)
+    # Wake priors need traffic isolated from pace: use the pace-model residual
+    # after each race's own effects (sector, driver, compound), not just trends.
+    expected_all = pace.expected_clean(table, "in_session")
+    pace_residual = (table["Duration"].to_numpy(dtype=float) - expected_all) / ref
+    effects = per_race_effect(table, pace_residual)
     descriptors = circuit_descriptors(table).loc[effects.index]
-    if len(effects) >= 4:
+    if len(effects) >= 4 and np.isfinite(descriptors[["sector_time_mean", "sector_time_cv"]].to_numpy()).all():
         eb = empirical_bayes(effects["theta"].to_numpy(), effects["se"].to_numpy(),
                              descriptors[["sector_time_mean", "sector_time_cv"]].to_numpy())
         result["wake_priors"] = {"per_race": effects.to_dict(orient="index"), "tau2": eb["tau2"],
@@ -115,19 +130,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     from cohort_v4 import _read_source, raw_laps_path
     specs, _records, aligned_paths, label_tables, _hash = _read_source(args.normalized_source.expanduser().resolve())
-    tables, order = {}, []
+    tables, order, pits = {}, [], set()
     for spec, path, labels in zip(specs, aligned_paths, label_tables):
         race_id = str(spec["race_id"])
         aligned = pd.read_parquet(path)
         chain = gap_chain(aligned, float(spec["lap_length_m"]))
         raw = pd.read_parquet(raw_laps_path(args.raw_sessions_dir, race_id))
         tables[race_id] = build_sector_table(labels.reset_index(drop=True), raw, chain)
+        pits |= pit_lap_set(raw, race_id)
         order.append(race_id)
         print(f"[traffic_study] {race_id}: {len(tables[race_id])} sectors", file=sys.stderr)
         del aligned, chain
     report = {"artifact_type": "hammertime-traffic-study",
               "note": "Read-only estimates on authentic data; not a held-out model score.",
-              **study(tables, order, bootstrap=args.bootstrap)}
+              **study(tables, order, bootstrap=args.bootstrap, pit_laps=pits)}
     text = json.dumps(_json(report), indent=2, allow_nan=False)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

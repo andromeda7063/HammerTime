@@ -9,7 +9,7 @@ import pandas as pd
 from scipy import integrate, stats
 
 ROOT = Path(__file__).resolve().parents[1]
-for path in (ROOT / "src", ROOT / "tools"):
+for path in (ROOT / "src", ROOT / "tools", ROOT / "tests"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
@@ -207,6 +207,72 @@ class TrafficStudyTests(unittest.TestCase):
         self.assertIn("seconds_per_sector", report["pace_traffic_curve"])
         self.assertIn("release_traffic_loss_seconds_per_lap", report["gate_proposals"])
         self.assertGreater(report["pace_traffic_curve"]["relative"][0], report["pace_traffic_curve"]["relative"][-1])
+
+
+
+class TrafficStudyRegressionTests(unittest.TestCase):
+    """Value checks through the real merge path (the first study run silently lost the leader chain)."""
+
+    def _tables(self):
+        from test_cohort_v4 import race_tables
+        from pace_model import build_sector_table
+        tables = {}
+        for index in range(5):
+            aligned, labels = race_tables(index, seconds=200.0)
+            chain = gap_chain(aligned, 1000.0)
+            tables[f"R{index}"] = build_sector_table(labels, None, chain)
+        return tables
+
+    def test_sector_table_carries_leader_chain(self):
+        table = self._tables()["R0"]
+        for column in ("Leader", "Gap2", "ClosingSpeed", "DRSActive", "EntryGap"):
+            self.assertIn(column, table)
+        self.assertGreater(table["Leader"].notna().mean(), 0.9)
+        self.assertTrue(np.isfinite(table["Gap2"]).all())
+        self.assertTrue((table["EntryGap"] <= table["Gap2"] + 1e-9).all())
+
+    def test_study_fits_censored_model_and_reports_leader_coverage(self):
+        from traffic_study import study
+        tables = self._tables()
+        report = study(tables, sorted(tables), bootstrap=2)
+        self.assertGreater(report["leader_coverage"], 0.9)
+        self.assertGreater(report["censored"]["rows"], 0)
+        self.assertIsNotNone(report["censored"]["sigma_potential"])
+
+    def test_leader_pit_cause_uses_raw_pit_laps(self):
+        rows = []
+        for lap in range(1, 12):
+            for s in range(20):
+                rows.append({"RaceId": "R", "Driver": "A", "LapNumber": lap, "EntryGap": 0.5 if lap <= 5 else 4.0,
+                             "Excluded": False, "Leader": "B" if lap <= 5 else "C", "Stint": 1.0})
+        table = pd.DataFrame(rows)
+        laps = lap_states(table, np.zeros(len(table)))
+        self.assertEqual(find_events(laps, "release")["cause"].tolist(), ["leader_changed"])
+        pitted = find_events(laps, "release", pit_laps={("R", "B", 6)})
+        self.assertEqual(pitted["cause"].tolist(), ["leader_pitted"])
+
+    def test_wake_prior_effect_is_free_of_driver_pace_confounding(self):
+        from wake_priors import per_race_effect
+        rng = np.random.default_rng(9)
+        rows = []
+        # Zero true traffic effect; the slow driver is close behind far more often,
+        # so a naive close-vs-clean comparison picks up pace, not traffic.
+        for driver, (pace, close_share) in {"slow": (0.03, 0.8), "fast": (0.0, 0.2)}.items():
+            for lap in range(2, 60):
+                gap = 0.5 if rng.random() < close_share else 5.0
+                for s in range(20):
+                    rows.append({"RaceId": "R", "Driver": driver, "LapNumber": lap, "MiniSector": s,
+                                 "Duration": 4.0 * (1 + pace + rng.normal(0, 0.01)), "TimeSec": 0.0,
+                                 "EntryGap": gap, "Compound": "SOFT", "TyreLife": 1.0, "Excluded": False,
+                                 "RaceProgress": lap / 60})
+        table = pd.DataFrame(rows)
+        ref = table.groupby(["RaceId", "MiniSector"])["Duration"].transform("median").to_numpy()
+        naive = per_race_effect(table, table["Duration"].to_numpy() / ref - 1.0)
+        model = PaceModel().fit(table)
+        residual = (table["Duration"].to_numpy() - model.expected_clean(table)) / ref
+        adjusted = per_race_effect(table, residual)
+        self.assertGreater(abs(float(naive["theta"].iloc[0])), 0.012)  # pace confounding in the naive version
+        self.assertLess(abs(float(adjusted["theta"].iloc[0])), 0.003)
 
 
 if __name__ == "__main__":

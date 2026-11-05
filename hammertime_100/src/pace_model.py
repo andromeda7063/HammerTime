@@ -75,9 +75,19 @@ def build_sector_table(labels: pd.DataFrame, raw_laps: pd.DataFrame | None = Non
         gaps = entry_gaps.rename(columns={"gap": "EntryGap"}).copy()
         gaps["Driver"] = gaps["Driver"].astype(str)
         gaps = gaps.sort_values("TimeSec")
-        merged = pd.merge_asof(table.reset_index().sort_values("TimeSec"), gaps, on="TimeSec", by="Driver",
-                               direction="backward", tolerance=0.5)
-        table["EntryGap"] = merged.set_index("index").sort_index()["EntryGap"].to_numpy(dtype=float)
+        # Carry every entry-state column (Leader, Gap2, ClosingSpeed, DRSActive, ...),
+        # not only the gap: the censored model and event causes need the leader.
+        carried = [column for column in gaps.columns if column not in ("TimeSec", "Driver")]
+        base = table.drop(columns=[c for c in carried if c in table.columns]).reset_index()
+        merged = pd.merge_asof(base.sort_values("TimeSec"), gaps, on="TimeSec", by="Driver",
+                               direction="backward", tolerance=0.5).set_index("index").sort_index()
+        for column in carried:
+            table[column] = merged[column].to_numpy()
+        table["EntryGap"] = pd.to_numeric(table["EntryGap"], errors="coerce")
+        if "Gap2" in table:
+            table["Gap2"] = pd.to_numeric(table["Gap2"], errors="coerce").replace([np.inf, -np.inf], 99.0)
+        if "Leader" in table:
+            table["Leader"] = table["Leader"].where(table["Leader"].notna(), None).astype(object)
         table["GapSource"] = "physical_entry"
     else:
         table["EntryGap"] = pd.to_numeric(table["AvgGap"], errors="coerce")

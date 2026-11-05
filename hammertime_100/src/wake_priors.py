@@ -42,6 +42,8 @@ def per_race_effect(table: pd.DataFrame, residual_rel: np.ndarray, close_gap: fl
             continue
         estimate = close.mean() - clean.mean()
         se = np.sqrt(close.var(ddof=1) / len(close) + clean.var(ddof=1) / len(clean))
+        if not (np.isfinite(estimate) and np.isfinite(se) and se > 0):
+            continue  # degenerate race (no residual variation): carries no usable information
         rows.append({"RaceId": race, "theta": float(estimate), "se": float(se), "n_close": int(len(close))})
     return pd.DataFrame(rows).set_index("RaceId") if rows else pd.DataFrame(columns=["theta", "se", "n_close"])
 
@@ -50,6 +52,10 @@ def empirical_bayes(theta: np.ndarray, se: np.ndarray, x: np.ndarray) -> dict:
     """Random-effects meta-regression (DerSimonian-Laird) with shrinkage and prior prediction."""
     theta, se = np.asarray(theta, float), np.asarray(se, float)
     x = np.column_stack([np.ones(len(theta)), np.asarray(x, float)]) if np.ndim(x) else np.ones((len(theta), 1))
+    keep = np.isfinite(theta) & np.isfinite(se) & (se > 0) & np.isfinite(x).all(axis=1)
+    if keep.sum() < x.shape[1]:
+        raise ValueError("empirical_bayes needs at least as many finite, positive-SE races as parameters.")
+    theta, se, x = theta[keep], se[keep], x[keep]
     w = 1.0 / se ** 2
     xtwx = x.T @ (w[:, None] * x)
     beta_fixed = np.linalg.pinv(xtwx) @ (x.T @ (w * theta))  # pinv tolerates collinear descriptors

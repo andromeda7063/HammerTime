@@ -34,13 +34,21 @@ def lap_states(table: pd.DataFrame, adjusted_relative: np.ndarray) -> pd.DataFra
 
 
 def find_events(laps: pd.DataFrame, kind: str = "release", close_gap: float = 1.0, clear_gap: float = 2.5,
-                window: int = 2, min_sectors: int = 10) -> pd.DataFrame:
-    """Events with the mean pace on the ``window`` laps before and after (event lap excluded)."""
+                window: int = 2, min_sectors: int = 10, pit_laps: set | None = None) -> pd.DataFrame:
+    """Events with the mean pace on the ``window`` laps before and after (event lap excluded).
+
+    ``pit_laps`` is a set of (RaceId, Driver, LapNumber) pit in/out laps. Pass it
+    from raw lap metadata: labelled sector tables usually contain no pit-lap rows,
+    so a leader's pit stop is otherwise invisible to the cause attribution.
+    """
     if kind not in ("release", "catch"):
         raise ValueError("kind must be 'release' or 'catch'.")
     events = []
-    pit_laps = {(row.RaceId, str(row.Driver), int(row.LapNumber))
-                for row in laps[laps["excluded"].astype(bool)].itertuples(index=False)}
+    if pit_laps is None:
+        pit_laps = {(row.RaceId, str(row.Driver), int(row.LapNumber))
+                    for row in laps[laps["excluded"].astype(bool)].itertuples(index=False)}
+    else:
+        pit_laps = {(str(race), str(driver), int(lap)) for race, driver, lap in pit_laps}
     for (race, driver), series in laps.groupby(["RaceId", "Driver"], sort=False):
         series = series.sort_values("LapNumber").reset_index(drop=True)
         lap_index = {int(lap): i for i, lap in enumerate(series["LapNumber"])}
